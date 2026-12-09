@@ -145,6 +145,9 @@ class Manager:
             j = Job(d.name)
             st = j.load()
             if st.get("status") in ("running", "queued"):
+                for s in st.get("steps", []):
+                    if s.get("status") == "running":
+                        j.step(s["name"], status="failed", error="Interrupted: the server was restarted.")
                 j.update(status="failed", error="Interrupted: the server was restarted.")
         threading.Thread(target=self._worker, daemon=True).start()
 
@@ -507,6 +510,24 @@ def relaxed_input(text: str, out: Path, mode: str) -> tuple[str, dict]:
 
 
 # --------------------------------------------------------------------------- pipeline
+def _no_gamma_tricks(job: Job, text: str, step: str) -> str:
+    """ph.x, gipaw.x and NSCF restarts cannot read a pw.x run made with 'K_POINTS gamma' (real wavefunctions).
+    The same single k-point as a 1x1x1 grid gives identical physics without the Gamma tricks."""
+    if re.search(r"^\s*K_POINTS\s*[\(\{]?\s*gamma", text, re.I | re.M):
+        job.log(f"{step}: K_POINTS gamma replaced by 'automatic 1 1 1 0 0 0' "
+                "(ph.x / gipaw.x / NSCF cannot use Gamma-point tricks; same k-point, about 2x slower).")
+        return qein.replace_card(text, "K_POINTS", "K_POINTS automatic\n  1 1 1 0 0 0\n")
+    return text
+
+
+def is_molecule(text: str) -> bool:
+    """Isolated molecule or cluster in a box: an empty gap of at least 6 Angstrom along all three axes."""
+    try:
+        return len(qein.vacuum_axes(qein.read_structure(text))) == 3
+    except Exception:
+        return False
+
+
 def _diag_failed(out: Path) -> bool:
     """pw.x stopped because Davidson left bands unconverged (common for non-collinear / spin-orbit bands)."""
     try:
@@ -536,6 +557,12 @@ def _check(job: Job, step: str, out: Path, rc: int, required=True) -> bool:
 
 def _hint(text: str) -> str:
     rules = [
+        ("Gamma-point tricks", "the SCF used K_POINTS gamma, which ph.x/gipaw.x cannot read; use "
+                               "'K_POINTS automatic 1 1 1 0 0 0' (QE Studio now does this itself)."),
+        ("signal 9", "the program was killed, almost always for running out of memory (WSL RAM): use fewer MPI "
+                     "processes, a lower cutoff or, for a molecule/slab, less vacuum. Raman needs the most memory."),
+        ("nb less than the number of proc", "too many MPI processes for this few bands: use fewer processes "
+                                            "(QE Studio retries projwfc.x with 1)."),
         ("read_rhog", "tmp/ was written by a different QE version or a failed run: rerun the whole job."),
         ("reading bands namelist", "bands.x input is malformed (missing newline after '/')."),
         ("not found", "a file is missing (pseudopotential or save folder)."),
@@ -725,6 +752,11 @@ def run_pipeline(mgr: Manager, job: Job):
                 (d / "projwfc.in").write_text(
                     f"&PROJWFC\n  prefix = '{prefix}'\n  outdir = '{outdir}'\n  filpdos = '{prefix}'\n  DeltaE = 0.01\n/\n")
                 rc = mgr.run(job, "projwfc.x", d / "projwfc.in", d / "projwfc.out", np_)
+                txt = (d / "projwfc.out").read_text(errors="replace") if (d / "projwfc.out").exists() else ""
+                if np_ > 1 and "JOB DONE" not in txt:
+                    # e.g. 'blk2cyc_zredist: nb less than the number of proc' (few bands, many MPI processes)
+                    job.log("projwfc.x failed with several MPI processes; retrying with 1 (it is quick).")
+                    rc = mgr.run(job, "projwfc.x", d / "projwfc.in", d / "projwfc.out", 1)
                 _check(job, "pdos", d / "projwfc.out", rc, required=False)
             for name, fn in (("dos", dos), ("pdos", pdos)):
                 try:
@@ -834,6 +866,7 @@ def run_phonons(mgr: Manager, job: Job, text: str, prefix: str, opts: dict, np_:
         except (TypeError, ValueError):
             cthr = 1e-6
         t = qein.set_param(t, "electrons", "conv_thr", min(cthr, 1e-12 * max(1, len(atoms))))
+        t = _no_gamma_tricks(job, t, "ph_scf")
         (pd / "scf.in").write_text(t)
         rc = mgr.run(job, "pw.x", pd / "scf.in", pd / "scf.out", np_, cwd=pd)
         _check(job, "ph_scf", pd / "scf.out", rc)
@@ -962,6 +995,7 @@ def run_spectra(mgr: Manager, job: Job, text: str, prefix: str, scf_res: dict, n
         t = qein.set_param(t, "control", "outdir", outdir)
         t = qein.set_param(t, "control", "pseudo_dir", "../pseudos/")
         t = qein.set_param(t, "electrons", "conv_thr", 1e-12)
+        t = _no_gamma_tricks(job, t, "sp_scf")
         (sd / "scf.in").write_text(t)
         rc = mgr.run(job, "pw.x", sd / "scf.in", sd / "scf.out", np_, cwd=sd)
         _check(job, "sp_scf", sd / "scf.out", rc)
@@ -973,10 +1007,15 @@ def run_spectra(mgr: Manager, job: Job, text: str, prefix: str, scf_res: dict, n
         _check(job, "sp_ph", sd / "ph.out", rc)
     _timed(job, "sp_ph", sp_ph)
 
+    molecule = is_molecule(text)
+
     def dyn():
-        (sd / "dynmat.in").write_text(spectra.dynmat_input(prefix))
+        (sd / "dynmat.in").write_text(spectra.dynmat_input(prefix, molecule=molecule))
         rc = mgr.run(job, "dynmat.x", sd / "dynmat.in", sd / "dynmat.out", 1, use_mpi=False, cwd=sd)
         _check(job, "dynmat", sd / "dynmat.out", rc)
+        if molecule:   # an isolated molecule has no LO-TO splitting (no macroscopic field)
+            job.log("Molecule in a box: acoustic sum rule 'zero-dim' (translations and rotations), no LO modes.")
+            return
         (sd / "dynmat_lo.in").write_text(spectra.dynmat_input(prefix, [1.0, 0.0, 0.0]))
         rc = mgr.run(job, "dynmat.x", sd / "dynmat_lo.in", sd / "dynmat_lo.out", 1, use_mpi=False, cwd=sd)
         _check(job, "dynmat", sd / "dynmat_lo.out", rc, required=False)
@@ -1013,6 +1052,7 @@ def run_uvvis(mgr: Manager, job: Job, text: str, prefix: str, opts: dict, np_: i
         t = qein.set_param(text, "control", "calculation", "scf")
         t = qein.set_param(t, "control", "outdir", outdir)
         t = qein.set_param(t, "control", "pseudo_dir", "../pseudos/")
+        t = _no_gamma_tricks(job, t, "uv_nscf")
         (ud / "scf.in").write_text(t)
         rc = mgr.run(job, "pw.x", ud / "scf.in", ud / "scf.out", np_, cwd=ud)
         _check(job, "uv_nscf", ud / "scf.out", rc)
@@ -1132,6 +1172,7 @@ def run_nmr(mgr: Manager, job: Job, text: str, prefix: str, np_: int):
         t = qein.set_param(t, "control", "outdir", outdir)
         t = qein.set_param(t, "control", "pseudo_dir", "../pseudos/")
         t = qein.set_param(t, "electrons", "conv_thr", 1e-10)
+        t = _no_gamma_tricks(job, t, "nmr_scf")
         (nd / "scf.in").write_text(t)
         rc = mgr.run(job, "pw.x", nd / "scf.in", nd / "scf.out", np_, cwd=nd, gipaw=True)
         _check(job, "nmr_scf", nd / "scf.out", rc)

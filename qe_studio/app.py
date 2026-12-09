@@ -256,6 +256,11 @@ def reanalyse(jid):
     job.step("analysis", status="done")
     st = job.load()
     if st.get("status") not in ("running", "queued", "cancelled"):
+        # a step left "running" belongs to a run that was interrupted: it stays a failure
+        for x in st["steps"]:
+            if x.get("status") == "running":
+                job.step(x["name"], status="failed", error="Interrupted before this step finished.")
+        st = job.load()
         failed = [x["name"] for x in st["steps"] if x.get("status") == "failed"]
         job.update(status="done" if not failed else "done_with_errors", failed_steps=failed, error=None, current_step=None)
     return jsonify({"ok": True})
@@ -463,6 +468,13 @@ def analyze():
 
 
 if __name__ == "__main__":
+    # A second copy must not start: its job manager would mark the first copy's running jobs as interrupted.
+    import socket
+    with socket.socket() as _s:
+        if _s.connect_ex(("127.0.0.1", config.PORT)) == 0:
+            print(f"QE Studio is already running at http://localhost:{config.PORT} - use that window. "
+                  "(Running jobs were left untouched.)")
+            raise SystemExit(1)
     jobs.manager()
     print(f"QE Studio running at http://localhost:{config.PORT}" + (" (public mode)" if config.PUBLIC else ""))
     app.run(host=config.HOST, port=config.PORT, debug=False, threaded=True)

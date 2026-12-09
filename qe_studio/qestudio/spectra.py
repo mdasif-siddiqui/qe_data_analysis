@@ -15,12 +15,14 @@ def ph_gamma_input(prefix: str, outdir: str, raman: bool) -> str:
             f"  tr2_ph = 1.0d-16\n  epsil = .true.\n  lraman = {'.true.' if raman else '.false.'}\n/\n0.0 0.0 0.0\n")
 
 
-def dynmat_input(prefix: str, q_dir: list[float] | None = None) -> str:
+def dynmat_input(prefix: str, q_dir: list[float] | None = None, molecule: bool = False) -> str:
     """dynmat.x writes eigenvectors to 'dynmat.out' by default; give them their own names so they never
-    overwrite the program's screen output (which holds the IR/Raman table)."""
+    overwrite the program's screen output (which holds the IR/Raman table).
+    molecule: asr = 'zero-dim' also removes the three rotations (6 zero modes instead of 3)."""
     q = "" if q_dir is None else f"\n  q(1) = {q_dir[0]}, q(2) = {q_dir[1]}, q(3) = {q_dir[2]}"
     tag = "_lo" if q_dir is not None else ""
-    return (f"&INPUT\n  fildyn = '{prefix}.dynG'\n  asr = 'crystal'{q}\n  filout = '{prefix}.modes{tag}'\n"
+    asr = "zero-dim" if molecule else "crystal"
+    return (f"&INPUT\n  fildyn = '{prefix}.dynG'\n  asr = '{asr}'{q}\n  filout = '{prefix}.modes{tag}'\n"
             f"  filmol = '{prefix}.mold{tag}'\n  filxsf = '{prefix}.axsf{tag}'\n/\n")
 
 

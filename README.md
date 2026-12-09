@@ -74,6 +74,10 @@ After the first start, nothing is installed again:
 3. **Look at old results anytime.** The **Runs** tab lists every calculation, saved in `qe_studio\runs\`.
 4. **When you're done, close the console window.** That stops the app. Don't close it while a calculation is
    running, or the calculation stops too.
+5. **Long runs (hours):** keep the laptop plugged in and awake. In Modern Standby the calculation pauses, and it
+   continues afterwards only if QE Studio was started with the Start file (a server started by other tools, such
+   as a coding assistant's preview, can be stopped when the PC wakes up). A second Start window does not disturb
+   the first: it says QE Studio is already running and exits.
 
 In short: **double-click → work in the browser → close the window.**
 
@@ -491,6 +495,36 @@ energies agree to all digits with the SCF runs made by hand for the IR & Raman t
 - **Fix from this test:** the k test used to rebuild its grids from a k-point density, so its "1×" point was 10×10×5
   instead of the input's 10×10×6. It now scales the input's own grid, as in the table above.
 
+## Test: IR and Raman of methane (molecule in a box)
+
+CH₄ in a cubic box with `K_POINTS gamma` was run with **relax first: relax** and **IR & Raman**. With PBE PAW
+(15 Å box, 50 Ry) only IR is possible; for Raman the same molecule was run with LDA norm-conserving `C.pz-vbc` /
+`H.pz-vbc` (10 Å box, 80 / 320 Ry; 14 minutes on 4 cores, 13 of them ph.x).
+
+| Mode | Measured (cm⁻¹) | PBE PAW (cm⁻¹) | LDA NC (cm⁻¹) | IR (km/mol, LDA) | Raman activity (Å⁴/amu, LDA) | Depolarisation |
+|---|---|---|---|---|---|---|
+| ν₄ (T₂) bend | 1306 | 1284 | 1252 | 61 | 0.3 | 0.75 |
+| ν₂ (E) bend | 1534 | 1507 | 1483 | 0 | 4.6 | 0.75 |
+| ν₁ (A₁) C–H stretch | 2917 | 2977 | 2970 | 0 | 256 | 0.00 |
+| ν₃ (T₂) C–H stretch | 3019 | 3085 | 3108 | 24 | 146 | 0.75 |
+
+Intensities are summed over the degenerate components.
+
+- **Accuracy:** PBE frequencies are within 2%, LDA with the old `pz-vbc` pseudopotentials within 4%. The selection
+  rules are right: only the T₂ modes are IR-active, all four are Raman-active, ν₁ is by far the strongest Raman line
+  and the only polarised one, as in gas-phase spectra.
+- **Fixes from this test:**
+  - ph.x stopped with "cannot start from pw.x data file using Gamma-point tricks". The IR/Raman, phonon, NMR and
+    UV-Vis SCF runs now use `K_POINTS automatic 1 1 1 0 0 0` instead of `gamma` (same k-point), and say so in the log.
+  - For a molecule (vacuum of at least 6 Å along all three axes) dynmat.x uses `asr = 'zero-dim'`, which removes the
+    three rotations as well as the translations, and the LO run is skipped (an isolated molecule has no LO–TO).
+  - projwfc.x stopped with "nb less than the number of proc" on another PC with 11 MPI processes and few bands. It is
+    now retried with one process. The error hint for this case no longer blames the tmp folder.
+  - The first Raman run in a 15 Å box at 100 Ry (192³ FFT grid) was killed by Linux for running out of memory
+    (about 2 GB per MPI process, 7.8 GB WSL). Failures with "signal 9" now get an out-of-memory hint.
+- **For molecules:** untick **Band structure** (bands of a molecule in a box are flat and only cost time: 19 minutes
+  here), and keep the box as small as the vacuum allows, especially for Raman.
+
 ## Limitations
 
 What is left is either outside what these QE programs calculate or simply not tested yet.
@@ -498,11 +532,15 @@ What is left is either outside what these QE programs calculate or simply not te
 - **Testing so far:** silicon (semiconductor) and aluminium (metal) have been run end to end; both are built-in
   examples. α-quartz and LiF/NaF (NMR), wurtzite AlN (IR & Raman, convergence tests), diamond (UV-Vis, phonons),
   aluminium (UV-Vis of a metal), bcc iron (ferromagnet), NiO (antiferromagnet, DFT+U) and GaAs (spin-orbit) were run
-  end to end from CIFs, and GaAs phonons (LO–TO) from an input file (see above). Space-group inputs, 2D k-paths and
+  end to end from CIFs, and GaAs phonons (LO–TO) and the CH₄ molecule (IR & Raman) from input files (see above). Space-group inputs, 2D k-paths and
   symmetry restoration after a relaxation were checked on Si, corundum, graphene and AlN. Other materials should work
   but are not yet tested; check the first results critically.
 - **Large systems:** on a 4-core laptop, more than about 20–30 atoms or high cutoffs take from many minutes to hours
-  (NiO+U with 4 atoms: about 2.5 hours for SCF, bands and DOS).
+  (NiO+U with 4 atoms: about 2.5 hours for SCF, bands and DOS; a 28-atom PbAlBO₄ vc-relax at 50 Ry needs 35–45
+  minutes per relaxation step). Memory is the other limit: Raman of a molecule in a 15 Å box at 100 Ry needed more
+  than the 7.8 GB WSL had.
+- **Molecules** (a box with vacuum on all sides): SCF, relaxation, IR and Raman work; bands, DOS and phonon
+  dispersions of a molecule have no physical meaning.
 - **Metals need dense k-grids.** The aluminium example's 12×12×12 grid is deliberately not converged: the app warns
   that E_F moves by +130 meV on the denser NSCF grid and that the convergence tests did not converge.
 - **DFT+U:** the converter's default U values are common literature values, not computed for your material
@@ -524,8 +562,8 @@ What is left is either outside what these QE programs calculate or simply not te
   - **Insulators only** (`occupations = 'fixed'`), because ph.x computes ε∞ and Born charges only for them.
   - **Raman** also needs LDA with norm-conserving pseudopotentials (a ph.x restriction); otherwise only IR is calculated.
   - **Spectra:** harmonic, at Γ only, with no two-phonon or anharmonic features.
-  - **Testing:** done with GaAs (TO 258 / LO 274 cm⁻¹ in LDA vs 268 / 292 measured) and wurtzite AlN from a CIF
-    (within 1–2% of measured, see above).
+  - **Testing:** done with GaAs (TO 258 / LO 274 cm⁻¹ in LDA vs 268 / 292 measured), wurtzite AlN from a CIF
+    (within 1–2% of measured) and the CH₄ molecule (see above).
   - **Relax first:** choose **relax first: vc-relax**; at the experimental lattice frequencies can be off by 10%.
 - **UV-Vis:**
   - **Approximation:** independent-particle, so no excitons and no local-field effects. These need the
