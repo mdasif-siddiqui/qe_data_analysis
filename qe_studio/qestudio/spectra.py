@@ -107,6 +107,19 @@ def analyse(d: Path, prefix: str) -> dict | None:
     res["raman_computed"] = "Raman tensor" in ph
     if (sd / "dynmat.out").exists():
         res["modes"] = parse_dynmat((sd / "dynmat.out").read_text(errors="replace"))
+    fdr = sd / "fdraman.json"
+    if not res["raman_computed"] and fdr.exists() and res.get("modes"):
+        import json
+        fd = json.loads(fdr.read_text())
+        optical = [m for m in res["modes"] if m["freq_cm1"] > 10]
+        if all(str(m["mode"]) in fd for m in optical):      # complete: every optical mode has its activity
+            for m in res["modes"]:
+                r = fd.get(str(m["mode"]))
+                m["raman"], m["depol"] = (r["raman"], r["depol"]) if r else (0.0, 0.0)
+            res["raman_computed"] = True
+            res["raman_method"] = "finite differences of ε∞ (pw.x + ph.x)"
+        else:
+            res["raman_partial"] = f"{sum(str(m['mode']) in fd for m in optical)} of {len(optical)} modes"
     if (sd / "dynmat_lo.out").exists() and res.get("modes"):
         lo = parse_dynmat((sd / "dynmat_lo.out").read_text(errors="replace"))
         _match_lo(res["modes"], [l["freq_cm1"] for l in lo])

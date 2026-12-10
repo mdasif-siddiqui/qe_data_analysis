@@ -416,7 +416,7 @@ $("#run").addEventListener("click", async () => {
     ecut_list: $("#o-ecut").value.trim(), k_list: $("#o-klist").value.trim(), conv_thr_mev: Number($("#o-thr").value) || 1,
     np: Number($("#o-np").value) || SYS.physical_cores, download_pseudos: $("#o-dl").checked,
     phonons: $("#o-ph").checked, spectra: $("#o-sp").checked,
-    nmr: $("#o-nmr").checked, relax: $("#o-relax").value,
+    nmr: $("#o-nmr").checked, relax: $("#o-relax").value, hp: $("#o-hp").checked, qha: $("#o-qha").checked,
     uvvis: $("#o-uv").checked, uv_scissor: Number($("#o-uvshift").value) || 0, uv_sigma: Number($("#o-uvsig").value) || 0.1,
     ph_qgrid: $("#o-qgrid").value.trim() ? $("#o-qgrid").value.trim().split(/[\s,x×]+/).map(Number) : null,
   };
@@ -596,17 +596,34 @@ function plotPhonons(el, ph, unitKey) {
   }
   Plotly.react(el, traces, lay, CONFIG);
 }
-function plotThermo(el, th, key) {
+function plotThermo(el, th, key, nPer = 1) {
+  // nPer = atoms per formula unit shown: 1 -> per mole of atoms, natoms -> per mole of unit cells
   const meta = { Cv: ["Heat capacity C_v", "J/(mol·K)"], S: ["Entropy S", "J/(mol·K)"], F: ["Free energy F", "kJ/mol"], U: ["Internal energy U", "kJ/mol"] }[key];
-  const traces = [{ x: th.T, y: th[key], mode: "lines", line: { color: css("--s1"), width: 2 }, showlegend: false,
+  const per = nPer > 1 ? "per mole of unit cells" : "per mole of atoms";
+  const traces = [{ x: th.T, y: th[key].map((v) => v * nPer), mode: "lines", line: { color: css("--s1"), width: 2 }, showlegend: false,
     hovertemplate: `T = %{x:.0f} K<br>${meta[0]} = %{y:.3f} ${meta[1]}<extra></extra>` }];
   const shapes = [], ann = [];
   if (key === "Cv") {
-    shapes.push({ type: "line", xref: "paper", x0: 0, x1: 1, y0: 24.943, y1: 24.943, line: { color: css("--muted"), width: 1, dash: "dash" } });
-    ann.push({ xref: "paper", x: 1, y: 24.943, text: "3R (Dulong–Petit)", showarrow: false, xanchor: "right", yshift: 9, font: { size: 11, color: css("--text-secondary") } });
+    const dp = 24.943 * nPer;
+    shapes.push({ type: "line", xref: "paper", x0: 0, x1: 1, y0: dp, y1: dp, line: { color: css("--muted"), width: 1, dash: "dash" } });
+    ann.push({ xref: "paper", x: 1, y: dp, text: nPer > 1 ? `3nR = ${dp.toFixed(2)} (Dulong–Petit)` : "3R (Dulong–Petit)", showarrow: false, xanchor: "right", yshift: 9, font: { size: 11, color: css("--text-secondary") } });
   }
-  Plotly.react(el, traces, layout({ xaxis: axis({ title: "Temperature (K)" }), yaxis: axis({ title: `${meta[0]} (${meta[1]} per mole of atoms)` }),
+  Plotly.react(el, traces, layout({ xaxis: axis({ title: "Temperature (K)" }), yaxis: axis({ title: `${meta[0]} (${meta[1]} ${per})` }),
     shapes, annotations: ann, hovermode: "x unified" }), CONFIG);
+}
+function thermoPer(ph) { return $("#th-per").value === "cell" ? (ph.natoms || 1) : 1; }
+function plotQHA(el, q, key) {
+  const T = q.T, line = (y, name, color, dash) => ({ x: T, y, mode: "lines", name, line: { color, width: 2, dash }, hovertemplate: `T = %{x:.0f} K<br>${name} = %{y:.4g}<extra></extra>` });
+  let traces, ytitle, xtitle = "Temperature (K)";
+  if (key === "alpha") { traces = [line(q.alpha_lin_per_K.map((a) => a * 1e6), "α", css("--s1"))]; ytitle = "linear α (10⁻⁶ /K)"; }
+  else if (key === "V") { traces = [line(q.V_A3, "V", css("--s1"))]; ytitle = "volume per cell (Å³)"; }
+  else if (key === "B") { traces = [line(q.B_GPa, "B", css("--s1"))]; ytitle = "bulk modulus (GPa)"; }
+  else if (key === "C") { traces = [line(q.Cp, "C_p", css("--s1")), line(q.Cv, "C_v", css("--s2"), "dash")]; ytitle = "J/(mol·K) per mole of atoms"; }
+  else { traces = [{ x: q.volumes_A3, y: q.E0_eV.map((e) => (e - Math.min(...q.E0_eV)) * 1000), mode: "lines+markers", name: "E₀", line: { color: css("--s1"), width: 2 } }];
+    ytitle = "E₀ − min (meV per cell)"; xtitle = "volume per cell (Å³)"; }
+  const zero = key === "alpha" ? [{ type: "line", xref: "paper", x0: 0, x1: 1, y0: 0, y1: 0, line: { color: css("--muted"), width: 1, dash: "dot" } }] : [];
+  Plotly.react(el, traces, layout({ xaxis: axis({ title: xtitle }), yaxis: axis({ title: ytitle }), shapes: zero,
+    showlegend: key === "C", hovermode: key === "E" ? "closest" : "x unified" }), CONFIG);
 }
 function renderPhonons(R) {
   const ph = R.phonons;
@@ -623,9 +640,18 @@ function renderPhonons(R) {
   plotPhonons($("#p-phonons"), ph, $("#ph-unit").value);
   $("#ph-note").textContent = `q-grid ${ph.qgrid ? ph.qgrid.join("×") : "?"} (ph.x), interpolated along the path by matdyn.x with the acoustic sum rule applied.` +
     (ph.asr_violation_cm1 !== undefined && ph.asr_violation_cm1 !== null ? ` Acoustic modes at Γ before the sum rule: ${ph.asr_violation_cm1.toFixed(1)} cm⁻¹.` : "");
+  const q = R.qha;
+  $("#qha-card").hidden = !(q && !q.partial);
+  if (q && !q.partial) {
+    plotQHA($("#p-qha"), q, $("#qha-key").value);
+    $("#qha-note").textContent = `F(V,T) = E₀(V) + F_vib(V,T) at ${q.volumes_A3.length} volumes, Birch–Murnaghan fit at every T. ` +
+      `300 K: α = ${(q.alpha_lin_300 * 1e6).toFixed(2)}×10⁻⁶ /K, V = ${q.V_300_A3.toFixed(3)} Å³ (static ${q.V0_static_A3.toFixed(3)}), ` +
+      `B = ${q.B_300_GPa.toFixed(1)} GPa (static ${q.B0_static_GPa.toFixed(1)}). The cell is scaled isotropically (exact for cubic crystals).`;
+  }
   if (ph.thermo) {
-    plotThermo($("#p-thermo"), ph.thermo, $("#th-key").value);
-    $("#th-note").textContent = `Harmonic approximation, per mole of atoms; ${ph.thermo.method || "from the phonon DOS"}.` +
+    const nPer = thermoPer(ph);
+    plotThermo($("#p-thermo"), ph.thermo, $("#th-key").value, nPer);
+    $("#th-note").textContent = `Harmonic approximation, ${nPer > 1 ? `per mole of unit cells (${nPer} atoms)` : "per mole of atoms"}; ${ph.thermo.method || "from the phonon DOS"}.` +
       (ph.thermo.imaginary_fraction > 0.001 ? ` ${(ph.thermo.imaginary_fraction * 100).toFixed(1)}% of modes are imaginary and left out.` : "");
   }
   const g = ph.gamma_cm1 || [], raw = ph.gamma_raw_cm1 || [];
@@ -686,7 +712,8 @@ function renderSpectra(R) {
     });
     plotSpectrum($("#p-raman"), rl, fwhm, xmax, "Raman", css("--s2"));
   } else $("#p-raman").innerHTML = `<div class="empty">Raman not calculated${sp.reason ? ": " + esc(sp.reason) : ""}</div>`;
-  $("#sp-note").textContent = "Peaks at the TO frequencies at Γ, Lorentzian broadening. IR intensities in km/mol, Raman activities in Å⁴/amu (dynmat.x). " +
+  $("#sp-note").textContent = "Peaks at the TO frequencies at Γ, Lorentzian broadening. IR intensities in km/mol, Raman activities in Å⁴/amu " +
+    (sp.raman_method ? `(${sp.raman_method}). ` : "(dynmat.x). ") +
     "Grey sticks show the individual modes. Two-phonon and anharmonic features are not included.";
   $("#sp-modes").innerHTML = `<table class="tbl"><thead><tr><th>Mode</th><th class="num">TO (cm⁻¹)</th><th class="num">LO (cm⁻¹)</th>` +
     `<th class="num">IR (km/mol)</th><th class="num">Raman (Å⁴/amu)</th><th class="num">depol.</th><th>Active</th></tr></thead><tbody>` +
@@ -813,7 +840,9 @@ $("#nmr-el").addEventListener("change", () => JOB && JOB.results && plotNMR(JOB.
 $("#nmr-fwhm").addEventListener("change", () => JOB && JOB.results && plotNMR(JOB.results.nmr, $("#nmr-el").value));
 ["#uv-log", "#uv-key"].forEach((s) => $(s).addEventListener("change", () => JOB && JOB.results && renderUV(JOB.results)));
 ["#sp-fwhm", "#sp-rmode"].forEach((s) => $(s).addEventListener("change", () => JOB && JOB.results && renderSpectra(JOB.results)));
-$("#th-key").addEventListener("change", () => JOB && JOB.results && JOB.results.phonons && plotThermo($("#p-thermo"), JOB.results.phonons.thermo, $("#th-key").value));
+$("#th-key").addEventListener("change", () => JOB && JOB.results && JOB.results.phonons && renderPhonons(JOB.results));
+$("#th-per").addEventListener("change", () => JOB && JOB.results && JOB.results.phonons && renderPhonons(JOB.results));
+$("#qha-key").addEventListener("change", () => JOB && JOB.results && JOB.results.qha && plotQHA($("#p-qha"), JOB.results.qha, $("#qha-key").value));
 
 /* ------------------------------------------------------------------ analyse outputs */
 $("#files-an").addEventListener("change", (e) => analyzeFiles(e.target.files));

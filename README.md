@@ -123,7 +123,8 @@ QE Studio works with any pw.x `scf.in`, not just the silicon example:
 - **Space-group inputs** (`space_group` + `ATOMIC_POSITIONS crystal_sg`): the inequivalent atoms are expanded with
   the space group's operations (spglib, including `uniqueb`, `origin_choice` and `rhombohedral`) and the run uses
   the primitive cell with explicit positions (`ibrav = 0`); the run log says so. Si gives the same energy as QE's own
-  expansion. Wyckoff letters instead of x y z are not supported.
+  expansion. Wyckoff letters instead of x y z (e.g. `Na 4a`, `O 2b 0.38`) are expanded by pw.x itself in a short
+  one-iteration run, and its atom list is used (checked on NaCl 4a/4b, Si 8a and wurtzite ZnO 2b with z).
 - **Relaxation first** (option **relax first** under SCF: `relax` for atom positions, `vc-relax` for positions and
   cell): a `pw.x` relaxation runs before everything else, with thresholds tight enough for phonons (forces
   < 10⁻⁴ Ry/bohr, pressure < 0.5 kbar). Its final structure is written into the run's `scf.in` (`ibrav = 0`, cell in Å,
@@ -138,9 +139,14 @@ QE Studio works with any pw.x `scf.in`, not just the silicon example:
 - **Metals** (`occupations = 'smearing'`): detected from bands crossing the Fermi level; plots use E_F = 0.
 - **Magnetic materials** (`nspin = 2`): spin-up and spin-down bands and DOS, plus the magnetisation.
 - **DFT+U:** a `HUBBARD` card (QE 7 format) or the older `Hubbard_U` keywords are used as given and listed in the
-  SCF tile. The CIF converter can add it (see below).
+  SCF tile. The CIF converter can add it (see below). Tick **compute Hubbard U (hp.x)** to replace the given values
+  with U from linear response (hp.x, Timrov et al.): an SCF with the input U, then hp.x on a small q-grid (for an
+  insulator run with smearing, hp.x is repeated after an SCF with fixed occupations); the computed
+  values are written into the run's `scf.in` before anything else runs, and listed on the run page. Collinear only.
 - **Spin-orbit coupling** (`noncolin`, `lspinorb`, fully relativistic pseudopotentials): bands and DOS, tested with
-  GaAs. If Davidson leaves bands unconverged in the band or NSCF step, it is rerun with the CG solver.
+  GaAs. If Davidson leaves bands unconverged in the band or NSCF step, it is rerun with the CG solver. With a
+  magnetic element the converter's **PBE + spin-orbit** option starts a non-collinear magnetic run (moments along z,
+  opposite for the antiferromagnetic sublattice); the moments are read as vectors and reported along their common axis.
 - **High-symmetry k-path:** chosen automatically for the lattice type, or entered by hand (e.g. `GXMGR`). Slabs and
   2D layers (an empty gap of at least 6 Å along one axis) get the 2D path, e.g. Γ–M–K–Γ for graphene.
 - **Convergence tests** (tick **Convergence tests**): SCF runs at 0.5×, 0.75×, 1×, 1.25×, 1.5× and 2× your ecutwfc
@@ -154,7 +160,12 @@ QE Studio works with any pw.x `scf.in`, not just the silicon example:
   - **Stability check:** warns about imaginary frequencies and large acoustic-sum-rule corrections.
   - **Frequencies at Γ** in a table, before and after the acoustic sum rule.
   - **Harmonic thermodynamics** summed over the phonon modes on a dense q-mesh: zero-point energy, heat capacity
-    C_v(T), entropy, free and internal energy from 0 to 1000 K, per mole of atoms.
+    C_v(T), entropy, free and internal energy from 0 to 1000 K, per mole of atoms or per mole of unit cells.
+  - **Thermal expansion** (tick **+ thermal expansion**): quasi-harmonic. Phonons are computed at four more volumes
+    (linear strain ±1 % and ±2 %, positions relaxed at each), F(V,T) = E₀(V) + F_vib(V,T) is fitted with a
+    Birch–Murnaghan equation of state at every temperature, giving V(T), the linear expansion coefficient α(T), the
+    bulk modulus B(T) and C_p. The cell is scaled isotropically, which is exact for cubic crystals and an
+    approximation for others. About five times the phonon time.
   - **Phonon DOS** broadening scales with the highest frequency (3 cm⁻¹ for silicon, 9 cm⁻¹ for diamond), so stiff
     materials do not get a spiky DOS.
   - **Cost:** much slower than bands/DOS. Silicon with a 4×4×4 q-grid takes about 20 minutes on 4 cores; for bigger
@@ -189,6 +200,12 @@ QE Studio works with any pw.x `scf.in`, not just the silicon example:
   - **Shown:** ε∞, Born charges, TO and LO frequencies (LO–TO splitting), IR intensities (km/mol) and Raman activities
     (Å⁴/amu) per mode, IR-/Raman-active/silent labels, and broadened spectra. Raman can be shown as intensities for a
     532 nm laser at 300 K.
+  - **Raman with any pseudopotentials:** ph.x computes Raman tensors only for LDA norm-conserving pseudopotentials.
+    Otherwise (PBE, ultrasoft, PAW) the Raman tensor of each optical mode is computed by finite differences: the atoms
+    are displaced by ± about 0.01 Å along the mode, ε∞ is computed with pw.x + ph.x at both, and
+    ∂ε/∂Q gives the activity and depolarisation ratio. This costs two SCF + ε∞ runs per mode; results are saved after
+    each mode, so a stopped run continues where it was. Checked against ph.x on CH₄ in LDA: 259.5 vs 256.4 (ν₁),
+    48.75 vs 48.50 (ν₃ component) and 2.14 vs 2.28 Å⁴/amu (ν₂ component), depolarisation ratios identical.
   - **Cost:** GaAs takes about 5 minutes; wurtzite AlN at 100 Ry about 30 minutes.
 - **UV-Vis absorption** (tick **UV-Vis**): an NSCF with many empty bands, then the dielectric function computed
   directly from QE's wavefunctions.
@@ -387,6 +404,29 @@ default U for Ni in an oxide). Bands, DOS and PDOS were run (SCF 18 minutes, the
   for NiO at this U; the rest of the difference to experiment is beyond DFT+U.
 - **Shown in the app:** the SCF tile lists "DFT+U: Ni1-3d 6.2 eV, Ni2-3d 6.2 eV".
 
+## Test: Hubbard U of NiO from linear response (hp.x)
+
+The NiO+U input (U = 6.2 eV, antiferromagnetic, 6×6×6 k-points) was run with **compute Hubbard U (hp.x)** on a
+2×2×2 q-grid (4 q-points). hp.x perturbs only Ni1, because Ni2 is equivalent by symmetry.
+
+| | Value |
+|---|---|
+| U(Ni 3d) from hp.x | **5.62 eV** (input 6.2 eV) |
+| Time on 4 cores | SCF 4.5 min, fixed-occupation SCF 7 min, hp.x 2 h 15 min |
+
+NiO was then run again with U = 5.62 eV (SCF and DOS, 30 minutes):
+
+| | U = 6.2 eV (input) | U = 5.62 eV (hp.x) | Measured |
+|---|---|---|---|
+| Ni moment | ±1.68 μB | ±1.66 μB | 1.64–1.9 μB |
+| Band gap | 3.13 eV indirect, 3.83 eV direct | 3.10 eV indirect, 3.65 eV direct (DOS k-grid) | ≈ 4.0–4.3 eV |
+
+- **Fixes:** started from U ≈ 0, hp.x did not converge in 4 hours, because PBE makes NiO nearly metallic. It now
+  starts from the input U. Started from 6.2 eV with smearing, hp.x stopped with "Fermi energy shift is zero",
+  because NiO has a gap. The app now repeats the SCF with fixed occupations and `tot_magnetization = 0`, as QE's HP
+  example 02 does, and reruns hp.x. QE 7.6 writes the result as a table rather than a `HUBBARD` card, so the app
+  could not read it at first. The table is now read.
+
 ## Test: LO–TO splitting of GaAs phonons
 
 GaAs (`Ga.pz-bhs`, `As.pz-bhs`, 50 Ry, LDA) was run with **relax first: vc-relax** and **Phonons** on a 4×4×4
@@ -525,6 +565,59 @@ Intensities are summed over the degenerate components.
 - **For molecules:** untick **Band structure** (bands of a molecule in a box are flat and only cost time: 19 minutes
   here), and keep the box as small as the vacuum allows, especially for Raman.
 
+## Test: phonons of wurtzite BeO (SCM tutorial)
+
+The [SCM QE phonon tutorial](https://www.scm.com/doc/Tutorials/ExternalPrograms/QEPhonons.html) computes phonons of
+wurtzite BeO (Materials Project mp-2542, 4 atoms) with a 4×4×3 k- and q-grid. The same structure was converted from
+its CIF with **PBE** (Be ultrasoft, O PAW; 50 / 400 Ry, where the tutorial uses 25 Ry) and run with **relax first:
+relax**, **Phonons** (q-grid 4×4×3) and **IR & Raman**: 35 minutes on 4 cores, 30 of them ph.x (8 irreducible q-points).
+
+| | This run | SCM tutorial | Measured |
+|---|---|---|---|
+| Zero-point energy (kJ/mol of cells) | 44.07 | 44.70 | |
+| C_v at 1000 K (J/(mol·K) of cells) | 93.0 | → 99.77 (3nR) at high T | |
+| E2(low) (cm⁻¹) | 330 | | 338 |
+| A1(TO) | 671 | | 678 |
+| E2(high), the strong DOS / Raman peak | 678 | ≈ 650 | 684 |
+| E1(TO) | 717 | | 722 |
+| E1(LO) | 1083 | | 1095 |
+| B1 (silent) | 707, 869 | | |
+
+- **Accuracy:** all optical modes are within 1–3 % of the measured Raman/IR frequencies; the higher cutoff here
+  moves E2(high) closer to experiment than the tutorial's 25 Ry. The zero-point energy agrees with the tutorial
+  within 1.4 %. C_v is still 7 % below Dulong–Petit at 1000 K because the highest modes (1083 cm⁻¹ ≈ 1560 K) are not
+  fully excited; the thermodynamics card can now show values per mole of unit cells, as the tutorial does.
+- **IR:** A1(TO) 1176 and E1(TO) 2 × 1128 km/mol; E2 and B1 modes are IR-inactive. ε∞ = 3.14 (measured ≈ 2.95,
+  GGA overestimates it), Born charge of Be +1.81.
+- **Raman by finite differences (PBE, ultrasoft/PAW):** ph.x has no Raman tensors for PBE, so the app displaced the
+  atoms along each of the 9 optical modes (± up to 0.01 Å) and differentiated ε∞: 18 SCF + ε∞ runs, 20 minutes.
+
+  | Mode | cm⁻¹ | Raman activity (Å⁴/amu) | Depolarisation | Active |
+  |---|---|---|---|---|
+  | E2(low) | 330 | 2 × 0.031 | 0.75 | Raman |
+  | A1(TO) | 671 | 4.89 | 0.68 | IR + Raman |
+  | E2(high) | 678 | 2 × 2.04 | 0.75 | Raman |
+  | B1(low) | 707 | 0.000 | | silent |
+  | E1(TO) | 717 | 2 × 0.62 | 0.75 | IR + Raman |
+  | B1(high) | 869 | 0.000 | | silent |
+
+  The selection rules of the wurtzite structure come out exactly: A1, E1 and E2 are Raman-active, the two B1 modes
+  are zero to 10⁻⁸, and E modes have the depolarisation ratio 0.75 of non-totally-symmetric modes. The spectrum is
+  dominated by A1(TO) and E2(high) near 675 cm⁻¹, with a weak E2(low) line at 330 cm⁻¹. Absolute activities were
+  not compared with a reference (the tutorial gives none); on CH₄ the same method agrees with ph.x within 1–6 %.
+- **Fixes from this test:** the displaced inputs first took the cell from pw.x's printed output (6–7 decimals); for
+  the fully symmetric A1 displacement that cell is not exactly hexagonal and ph.x stopped with "D_S (l=2) for this
+  symmetry operation is not orthogonal". The exact cell from `scf.in` is now used. The displacement runs also had
+  the wrong working folder.
+
+## Test: bcc iron with spin-orbit coupling and magnetism
+
+Fe (bcc, from a CIF) converted with **PBE + spin-orbit** and spin *auto* gives a non-collinear magnetic input
+(`noncolin`, `lspinorb`, moment started along z). SCF on a 10×10×10 grid: 1.5 minutes. Total magnetisation
+2.19 μB per atom (measured 2.22 μB, spin plus orbital), 2.27 μB inside the Fe sphere, along z; labelled
+ferromagnetic. The non-collinear per-site output ("atom number … magnetization : mx my mz") is now read, so the
+Magnetisation tile shows the site moment as for collinear runs.
+
 ## Limitations
 
 What is left is either outside what these QE programs calculate or simply not tested yet.
@@ -532,27 +625,35 @@ What is left is either outside what these QE programs calculate or simply not te
 - **Testing so far:** silicon (semiconductor) and aluminium (metal) have been run end to end; both are built-in
   examples. α-quartz and LiF/NaF (NMR), wurtzite AlN (IR & Raman, convergence tests), diamond (UV-Vis, phonons),
   aluminium (UV-Vis of a metal), bcc iron (ferromagnet), NiO (antiferromagnet, DFT+U) and GaAs (spin-orbit) were run
-  end to end from CIFs, and GaAs phonons (LO–TO) and the CH₄ molecule (IR & Raman) from input files (see above). Space-group inputs, 2D k-paths and
+  end to end from CIFs, and GaAs phonons (LO–TO) and the CH₄ molecule (IR & Raman) from input files (see above).
+  Wurtzite BeO (phonons, thermodynamics, finite-difference Raman) and bcc Fe with spin-orbit coupling were added
+  later. Space-group inputs, 2D k-paths and
   symmetry restoration after a relaxation were checked on Si, corundum, graphene and AlN. Other materials should work
   but are not yet tested; check the first results critically.
 - **Large systems:** on a 4-core laptop, more than about 20–30 atoms or high cutoffs take from many minutes to hours
   (NiO+U with 4 atoms: about 2.5 hours for SCF, bands and DOS; a 28-atom PbAlBO₄ vc-relax at 50 Ry needs 35–45
   minutes per relaxation step). Memory is the other limit: Raman of a molecule in a 15 Å box at 100 Ry needed more
   than the 7.8 GB WSL had.
-- **Molecules** (a box with vacuum on all sides): SCF, relaxation, IR and Raman work; bands, DOS and phonon
-  dispersions of a molecule have no physical meaning.
+- **Molecules** (a box with vacuum on all sides): SCF, relaxation, IR and Raman work. Band structure and phonon
+  dispersion are skipped automatically, with a message (they have no meaning for a molecule).
 - **Metals need dense k-grids.** The aluminium example's 12×12×12 grid is deliberately not converged: the app warns
   that E_F moves by +130 meV on the denser NSCF grid and that the convergence tests did not converge.
-- **DFT+U:** the converter's default U values are common literature values, not computed for your material
-  (QE's `hp.x` can do that, but is not run). U is added only to transition metals in oxides and fluorides.
-- **Spin-orbit:** the converter's **PBE + spin-orbit** option is for non-magnetic materials; magnetic non-collinear
-  runs (spin-orbit plus magnetism) need a hand-written input and are untested.
-- **Space-group inputs:** positions must be given as x y z; Wyckoff letters are not supported.
+- **DFT+U:** the converter's default U values are common literature values. **compute Hubbard U (hp.x)** replaces
+  them with linear-response values (NiO: 5.62 eV instead of 6.2), but it is slow (2–3 hours for NiO on 4 cores), does one hp.x step from the input U
+  rather than iterating U to self-consistency, works only for collinear runs, and does not compute the inter-site V.
+  Starting hp.x from U ≈ 0 did not converge for NiO (GGA makes it nearly metallic), which is why the input U is used.
+- **Spin-orbit with magnetism:** tested on bcc Fe only (moments along z). The magnetisation direction is a choice
+  of the input (magnetic anisotropy energies need separate runs per direction), and non-collinear magnetic runs
+  need smearing.
+- **Space-group inputs with Wyckoff letters** need a run of pw.x to expand them, so they cannot be previewed in the
+  structure viewer before the job starts.
 - **Relaxation:** a relaxation that does not converge within 100 steps is reported, and its last structure is used.
   Symmetry is restored only when the distortion is below about 10⁻³ Å, and not when atoms have fixed-position flags.
 - **Phonons:**
-  - **Physics not included:** harmonic only, so no anharmonic effects, phonon lifetimes or thermal expansion (these
-    need methods beyond DFPT, e.g. quasi-harmonic or third-order force constants).
+  - **Physics not included:** no anharmonic effects or phonon lifetimes (these need third-order force constants,
+    outside ph.x). Thermal expansion is available in the quasi-harmonic approximation (tick **+ thermal
+    expansion**), with an isotropic cell scaling, so the different expansion along a and c of non-cubic crystals is
+    not resolved. It has been checked on a model Einstein solid, not yet on a real material run.
   - **LO–TO** splitting is included for insulators only; metals have none, as expected physically.
   - **Inputs:** phonons need a relaxed structure (zero forces) and tight convergence; the app runs its own SCF with
     `conv_thr` ≤ 1e-12. Choose **relax first: vc-relax** (or give an input that is already relaxed with the same
@@ -560,7 +661,8 @@ What is left is either outside what these QE programs calculate or simply not te
   - **Testing:** silicon, diamond (from a CIF) and GaAs (see above).
 - **IR & Raman:**
   - **Insulators only** (`occupations = 'fixed'`), because ph.x computes ε∞ and Born charges only for them.
-  - **Raman** also needs LDA with norm-conserving pseudopotentials (a ph.x restriction); otherwise only IR is calculated.
+  - **Raman** comes from ph.x only for LDA with norm-conserving pseudopotentials; otherwise it is computed by finite
+    differences of ε∞, which costs two extra SCF + ε∞ runs per optical mode (BeO: 20 minutes for 9 modes).
   - **Spectra:** harmonic, at Γ only, with no two-phonon or anharmonic features.
   - **Testing:** done with GaAs (TO 258 / LO 274 cm⁻¹ in LDA vs 268 / 292 measured), wurtzite AlN from a CIF
     (within 1–2% of measured) and the CH₄ molecule (see above).

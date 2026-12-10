@@ -418,6 +418,15 @@ def _crystal_sg_atoms(parsed: dict):
     return atoms
 
 
+def has_wyckoff(text_or_parsed) -> bool:
+    """crystal_sg positions given as Wyckoff letters ('Si 8a', 'O 24e 0.3'), which only pw.x can expand."""
+    parsed = parse_input(text_or_parsed) if isinstance(text_or_parsed, str) else text_or_parsed
+    pc = parsed["cards"].get("ATOMIC_POSITIONS")
+    if not pc or (pc["option"] or "").lower() != "crystal_sg":
+        return False
+    return any(len(ln.split()) >= 2 and re.fullmatch(r"\d*[A-Za-z]", ln.split()[1]) for ln in pc["lines"])
+
+
 def _hall_is_R(sg: int) -> bool:
     """True for the rhombohedral (R-centred) trigonal groups, which QE can give on rhombohedral axes."""
     return sg in (146, 148, 155, 160, 161, 166, 167)
@@ -727,7 +736,11 @@ def inspect(text: str) -> dict:
         else:
             res["nscf_grid"] = kgrid_for_density(atoms, 12)
     except Exception as e:
-        res["errors"].append(f"Could not build the structure from the input: {e}")
+        if has_wyckoff(parsed):     # pw.x expands Wyckoff letters when the job starts; no preview before that
+            res["warnings"].append("Wyckoff-letter positions: pw.x expands them when the job starts, so the structure "
+                                   "preview and k-path are shown on the run page only.")
+        else:
+            res["errors"].append(f"Could not build the structure from the input: {e}")
     if occ == "fixed" and res["nspin"] == 2:
         res["warnings"].append("nspin=2 with fixed occupations needs tot_magnetization; consider smearing.")
     return res

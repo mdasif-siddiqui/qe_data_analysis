@@ -353,19 +353,31 @@ def cif_to_scf(cif_text: str, functional: str = "pbe", primitive: bool = True, o
     if occupations == "smearing":
         lines += ["  occupations = 'smearing'", "  smearing = 'mv'", "  degauss = 0.01"]
     mag = [el for el in elements if el in MAGNETIC]
-    if functional == "pbe-so":
-        # spin-orbit: two-component spinors. Magnetic order then needs non-collinear starting moments (angle1/2),
-        # which this converter does not set up: SOC inputs are made non-magnetic.
-        lines += ["  noncolin = .true.", "  lspinorb = .true."]
-        info["spin"] = "spin-orbit coupling (noncolin, lspinorb), non-magnetic"
-        if mag and spin != "off":
-            warnings.append(f"Spin-orbit coupling: {', '.join(mag)} is usually magnetic, but magnetic SOC inputs "
-                            "(starting_magnetization with angle1/angle2) are not set up by the converter; this input is "
-                            "non-magnetic. Add them by hand if needed.")
-        spin = "off"
     polarised = spin in ("on", "afm") or (spin == "auto" and bool(mag))
-    info["spin"] = info["spin"] if functional == "pbe-so" else ("spin-polarised (antiferromagnetic start: " + ", ".join(f"{s} {'+' if v > 0 else '−'}" for s, v in afm_sign.items()) + ")"
-                    if afm_sign else "spin-polarised (ferromagnetic start)" if polarised else "non-magnetic")
+    if functional == "pbe-so":
+        # spin-orbit: two-component spinors. A magnetic material gets non-collinear starting moments along z
+        # (angle1 = 0, or 180 for the down sublattice of an antiferromagnet); QE keeps the direction free.
+        lines += ["  noncolin = .true.", "  lspinorb = .true."]
+        if polarised:
+            for i, sp in enumerate(species_list, 1):
+                el = sp_el[sp]
+                if sp in afm_sign or el in MAGNETIC or spin == "on":
+                    lines.append(f"  starting_magnetization({i}) = {0.5 if el in MAGNETIC or sp in afm_sign else 0.1}")
+                    lines.append(f"  angle1({i}) = {180 if afm_sign.get(sp, 1) < 0 else 0}")
+                    lines.append(f"  angle2({i}) = 0")
+            info["spin"] = ("spin-orbit coupling, magnetic (non-collinear start along z" +
+                            (", antiferromagnetic: " + ", ".join(f"{s} {'↑' if v > 0 else '↓'}" for s, v in afm_sign.items())
+                             if afm_sign else ", ferromagnetic") + ")")
+            warnings.append("Magnetic spin-orbit input: moments start along z (angle1/angle2). The magnetisation direction "
+                            "matters with SOC (magnetic anisotropy); change angle1/angle2 to start along another axis.")
+            if occupations != "smearing":
+                warnings.append("Magnetic spin-orbit runs normally need smearing; fixed occupations may not converge.")
+        else:
+            info["spin"] = "spin-orbit coupling (noncolin, lspinorb), non-magnetic"
+        polarised = False                      # no nspin = 2 with noncolin
+    else:
+        info["spin"] = ("spin-polarised (antiferromagnetic start: " + ", ".join(f"{s} {'+' if v > 0 else '−'}" for s, v in afm_sign.items()) + ")"
+                        if afm_sign else "spin-polarised (ferromagnetic start)" if polarised else "non-magnetic")
     if polarised:
         lines.append("  nspin = 2")
         for i, sp in enumerate(species_list, 1):

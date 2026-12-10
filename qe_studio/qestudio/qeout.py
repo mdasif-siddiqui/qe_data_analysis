@@ -155,13 +155,44 @@ def parse_pw(text: str) -> dict:
     d["pressure_kbar"] = _last(r"P=\s*(" + FLOAT + ")", text)
     d["total_mag"] = _last(r"total magnetization\s*=\s*(" + FLOAT + ")", text)
     d["abs_mag"] = _last(r"absolute magnetization\s*=\s*(" + FLOAT + ")", text)
+    # non-collinear runs print vectors: "total magnetization = mx my mz", "magn= mx my mz"
+    tv = re.findall(r"total magnetization\s*=\s*(" + FLOAT + r")\s+(" + FLOAT + r")\s+(" + FLOAT + ")", text)
+    total_vec = [_f(x) for x in tv[-1]] if tv else None
     # moments integrated in a small sphere per atom (last block printed); antiferromagnets have total ~ 0
     blocks = text.split("Magnetic moment per site")
+    # non-collinear runs print one block per atom instead:
+    #   atom number    1 relative position : ...   charge :  14.41 (integrated ...)   magnetization : mx my mz
+    nc = re.findall(r"atom number\s+(\d+)\s+relative position.*?\n\s*charge\s*:\s*(" + FLOAT + r").*?\n\s*magnetization\s*:\s*("
+                    + FLOAT + r")\s+(" + FLOAT + r")\s+(" + FLOAT + ")", text)
+    if len(blocks) <= 1 and nc:
+        last: dict = {}
+        for s in nc:                       # later blocks (convergence) overwrite the starting ones
+            last[int(s[0])] = s
+        blocks = ["", ""]
+        sites_nc = [(str(a), s[1], s[2], s[3], s[4]) for a, s in sorted(last.items())]
+    else:
+        sites_nc = None
     if len(blocks) > 1:
-        sites = re.findall(r"atom\s*:?\s*(\d+)\s*(?:\(R=\s*(?:" + FLOAT + r")\))?\s*charge\s*[=:]\s*(" + FLOAT + r")\s*magn\s*[=:]\s*("
-                           + FLOAT + ")", blocks[-1][:4000])
-        if sites:
-            d["site_moments"] = [{"atom": int(a), "charge": _f(c), "magn": _f(m)} for a, c, m in sites]
+        sites = sites_nc or re.findall(r"atom\s*:?\s*(\d+)\s*(?:\(R=\s*(?:" + FLOAT + r")\))?\s*charge\s*[=:]\s*(" + FLOAT + r")\s*magn\s*[=:]\s*("
+                           + FLOAT + r")(?:\s+(" + FLOAT + r")\s+(" + FLOAT + r"))?", blocks[-1][:4000])
+        if sites and all(s[3] != "" for s in sites):
+            # vectors: report each moment along the magnetisation axis (the largest site moment's direction)
+            vecs = [[_f(s[2]), _f(s[3]), _f(s[4])] for s in sites]
+            ref = max(vecs, key=lambda v: sum(x * x for x in v))
+            n = sum(x * x for x in ref) ** 0.5 or 1.0
+            axis = [x / n for x in ref]
+            proj = lambda v: sum(a * b for a, b in zip(v, axis))
+            d["site_moments"] = [{"atom": int(s[0]), "charge": _f(s[1]), "magn": round(proj(v), 4), "vec": v}
+                                 for s, v in zip(sites, vecs)]
+            d["mag_axis"] = [round(x, 4) for x in axis]
+            if total_vec:
+                d["total_mag"] = round(proj(total_vec), 4)
+                d["total_mag_vec"] = total_vec
+        elif sites:
+            d["site_moments"] = [{"atom": int(a), "charge": _f(c), "magn": _f(m)} for a, c, m, *_ in sites]
+    elif total_vec:
+        d["total_mag_vec"] = total_vec
+        d["total_mag"] = round(sum(x * x for x in total_vec) ** 0.5, 4)
     d["scf_iterations"] = _last(r"convergence has been achieved in\s+(\d+)\s+iterations", text, conv=int)
     wall = _last(r"PWSCF\s*:\s*(.*?)CPU\s+(.*?)WALL", text, group=2, conv=str)
     d["wall_s"] = _wall_seconds(wall) if wall else None

@@ -290,6 +290,9 @@ def create_job(scf_text: str, scf_name: str, pseudo_files: dict[str, bytes], opt
     for name, data in pseudo_files.items():
         (pdir / pseudos.safe_name(name)).write_bytes(data)
     steps = [{"name": "prepare", "label": "Prepare inputs & pseudopotentials"}]
+    if options.get("hp") and re.search(r"^\s*HUBBARD", fixed, re.I | re.M):
+        steps += [{"name": "hp_scf", "label": "Hubbard U: SCF with the input U (pw.x)"},
+                  {"name": "hp", "label": "Hubbard U from linear response (hp.x)"}]
     rmode = relax_mode(fixed, options)
     if rmode:
         steps += [{"name": "relax", "label": f"Structure relaxation (pw.x {rmode})"}]
@@ -306,10 +309,13 @@ def create_job(scf_text: str, scf_name: str, pseudo_files: dict[str, bytes], opt
                   {"name": "ph", "label": "Phonons: DFPT on q-grid (ph.x)"},
                   {"name": "q2r", "label": "Force constants (q2r.x)"},
                   {"name": "matdyn", "label": "Dispersion + phonon DOS (matdyn.x)"}]
+        if options.get("qha"):
+            steps += [{"name": "qha", "label": "Thermal expansion: phonons at 4 more volumes (quasi-harmonic)"}]
     if options.get("spectra"):
         steps += [{"name": "sp_scf", "label": "IR/Raman: tight SCF (pw.x)"},
                   {"name": "sp_ph", "label": "IR/Raman: Γ phonons, dielectric, Raman (ph.x)"},
-                  {"name": "dynmat", "label": "IR/Raman intensities (dynmat.x)"}]
+                  {"name": "dynmat", "label": "IR/Raman intensities (dynmat.x)"},
+                  {"name": "fd_raman", "label": "Raman by finite differences (GGA / ultrasoft / PAW)"}]
     if options.get("uvvis"):
         steps += [{"name": "uv_nscf", "label": "UV-Vis: SCF + NSCF with empty bands (pw.x)"},
                   {"name": "optics", "label": "UV-Vis: dielectric function and absorption"}]
@@ -520,6 +526,174 @@ def _no_gamma_tricks(job: Job, text: str, step: str) -> str:
     return text
 
 
+def hubbard_card(text: str) -> tuple[str, list[str]] | None:
+    """(option, lines) of the HUBBARD card, or None."""
+    m = re.search(r"^\s*HUBBARD\s*[\(\{]?\s*([\w-]*)\s*[\)\}]?\s*\n((?:\s*[UVJ]\w*\s+\S+.*\n?)+)", text, re.I | re.M)
+    if not m:
+        return None
+    return m.group(1) or "ortho-atomic", [l.strip() for l in m.group(2).strip().splitlines() if l.strip()]
+
+
+def hp_u_values(text: str) -> dict[str, float]:
+    """{'Ni1-3d': 5.6156, ...} from hp.x's Hubbard_parameters.dat. QE 7.x writes a table
+    'site n. type label spin new_type new_label manifold Hubbard U (eV)'; older or other versions may write a
+    HUBBARD card instead, which is read as a fallback."""
+    vals: dict[str, float] = {}
+    m = re.search(r"Hubbard U parameters:.*?\n(.*?)(?:\n\s*\n|\Z)", text, re.S)
+    if m:
+        for line in m.group(1).splitlines():
+            p = line.split()
+            if len(p) >= 8 and p[0].isdigit():
+                try:
+                    vals.setdefault(f"{p[2]}-{p[6]}", float(p[7].replace("d", "e").replace("D", "e")))
+                except ValueError:
+                    pass
+    if not vals:
+        card = hubbard_card(text)
+        for l in card[1] if card else []:
+            p = l.split()
+            if p[0].upper() == "U" and len(p) >= 3:
+                vals[p[1]] = float(p[2].replace("d", "e").replace("D", "e"))
+    return vals
+
+
+def hp_qgrid(text: str) -> list[int]:
+    """q-grid for hp.x: about 6 Angstrom-sized supercell per direction, at least 1."""
+    atoms = qein.read_structure(text)
+    return [max(1, min(4, int(math.ceil(6.0 / L)))) for L in atoms.cell.lengths()]
+
+
+def run_hp(mgr: "Manager", job: Job, scf_in: Path, prefix: str, opts: dict, np_: int, results: dict):
+    """Compute Hubbard U with hp.x (DFPT linear response, Timrov et al.) on top of a DFT+U ground state with the
+    input's U, and write the resulting HUBBARD card into scf.in so every later step uses it."""
+    d = job.dir / "hubbard"
+    d.mkdir(exist_ok=True)
+    text = scf_in.read_text()
+    hc = hubbard_card(text)
+    if not hc:
+        job.step("hp_scf", status="skipped", error="No HUBBARD card in the input.")
+        job.step("hp", status="skipped", error="No HUBBARD card in the input.")
+        return
+    proj, lines = hc
+    if qein.get(qein.parse_input(text), "system", "noncolin", False):
+        for s_ in ("hp_scf", "hp"):
+            job.step(s_, status="skipped", error="hp.x does not support non-collinear / spin-orbit runs.")
+        return
+    old = {l.split()[1]: l.split()[2] for l in lines if l.split()[0].upper() == "U" and len(l.split()) >= 3}
+    scratch = job.scratch / "hubbard"
+    scratch.mkdir(parents=True, exist_ok=True)
+    outdir = str(scratch) + "/"
+
+    def hp_scf():
+        # Start from the input's U, not U ~ 0: plain GGA often makes Mott/charge-transfer insulators such as NiO
+        # (nearly) metallic, and hp.x then converges very badly (NiO from U ~ 0 did not converge in 4 hours).
+        # One hp.x step from a reasonable U is the usual first step of the self-consistent U cycle.
+        u0 = "\n".join(f"U {k} {v if float(v.replace('d', 'e').replace('D', 'e')) > 1e-6 else '1.0d-8'}"
+                       for k, v in old.items()) + "\n"
+        t = qein.replace_card(text, "HUBBARD", f"HUBBARD ({proj})\n" + u0)
+        t = qein.set_param(t, "control", "outdir", outdir)
+        t = qein.set_param(t, "control", "pseudo_dir", "../pseudos/")
+        t = qein.set_param(t, "control", "calculation", "scf")
+        t = qein.set_param(t, "electrons", "conv_thr", 1e-10)
+        (d / "scf.in").write_text(t)
+        rc = mgr.run(job, "pw.x", d / "scf.in", d / "scf.out", np_, cwd=d)
+        _check(job, "hp_scf", d / "scf.out", rc)
+    _timed(job, "hp_scf", hp_scf)
+
+    def hp():
+        q = [int(x) for x in (opts.get("hp_qgrid") or hp_qgrid(text))]
+        (d / "hp.in").write_text(f"&INPUTHP\n  prefix = '{prefix}'\n  outdir = '{outdir}'\n"
+                                 f"  nq1 = {q[0]}, nq2 = {q[1]}, nq3 = {q[2]}\n  conv_thr_chi = 1.0d-5\n"
+                                 f"  alpha_mix(1) = 0.1\n  niter_max = 200\n  iverbosity = 2\n/\n")
+        job.log(f"hp.x q-grid {q[0]}x{q[1]}x{q[2]}")
+        rc = mgr.run(job, "hp.x", d / "hp.in", d / "hp.out", np_, cwd=d)
+        hpo = (d / "hp.out").read_text(errors="replace")
+        parsed = qein.parse_input((d / "scf.in").read_text())
+        if ("Fermi energy shift is zero" in hpo
+                and str(qein.get(parsed, "system", "occupations", "")).strip("'\"").lower() == "smearing"
+                and int(qein.get(parsed, "system", "nspin", 1) or 1) == 2):
+            # A magnetic insulator run with smearing: hp.x needs fixed occupations. Two-step procedure of
+            # QE's HP/example02: take the total magnetisation of the smearing SCF, rerun with fixed occupations.
+            (d / "hp.out").rename(d / "hp_smearing.out")
+            mag = qeout.parse_pw((d / "scf.out").read_text(errors="replace")).get("total_mag") or 0.0
+            job.log(f"hp.x: the system has a gap, so it is rerun with fixed occupations (nspin = 2, "
+                    f"tot_magnetization = {round(mag)}), as QE's HP example 02 does for magnetic insulators.")
+            t = (d / "scf.in").read_text()
+            for k in ("smearing", "degauss"):
+                t = qein.remove_param(t, "system", k)
+            t = qein.set_param(t, "system", "occupations", "fixed")
+            t = qein.set_param(t, "system", "tot_magnetization", int(round(mag)))
+            (d / "scf_fixed.in").write_text(t)
+            rc = mgr.run(job, "pw.x", d / "scf_fixed.in", d / "scf_fixed.out", np_, cwd=d)
+            _check(job, "hp", d / "scf_fixed.out", rc)
+            rc = mgr.run(job, "hp.x", d / "hp.in", d / "hp.out", np_, cwd=d)
+        _check(job, "hp", d / "hp.out", rc)
+        par = d / f"{prefix}.Hubbard_parameters.dat"
+        if not par.exists():
+            cand = list(d.glob("*Hubbard_parameters.dat")) + list(scratch.glob("*Hubbard_parameters.dat"))
+            par = cand[0] if cand else par
+        ptxt = par.read_text(errors="replace") if par.exists() else ""
+        computed = hp_u_values(ptxt)
+        if not computed:
+            raise RuntimeError("hp.x wrote no Hubbard U values in Hubbard_parameters.dat (see hubbard/hp.out).")
+        card = f"HUBBARD ({proj})\n" + "\n".join(
+            f"U {k} {computed.get(k, float(v.replace('d', 'e'))):.4f}" for k, v in old.items()) + "\n"
+        scf_in.write_text(qein.replace_card(scf_in.read_text(), "HUBBARD", card))
+        summary = [{"manifold": k, "U_input_eV": float(old[k].replace("d", "e")), "U_hp_eV": computed.get(k)} for k in old]
+        (d / "hubbard.json").write_text(json.dumps({"qgrid": q, "values": summary}, indent=1))
+        results["hubbard_hp"] = summary
+        job.log("Hubbard U from hp.x: " + ", ".join(f"{s['manifold']} {s['U_hp_eV']:.2f} eV (was {s['U_input_eV']:g})"
+                                                   for s in summary if s["U_hp_eV"] is not None) + "; scf.in updated.")
+        shutil.rmtree(scratch, ignore_errors=True)
+    _timed(job, "hp", hp)
+
+
+def expand_wyckoff(mgr: "Manager", job: Job, text: str):
+    """Let pw.x expand crystal_sg Wyckoff letters (it has the tables): a throw-away run at a tiny cutoff, stopped
+    after one SCF iteration, whose output lists every atom. Returns ase.Atoms with info labels / space_group."""
+    from ase import Atoms
+    from . import fdraman
+    wd = job.scratch / "wyckoff"
+    wd.mkdir(parents=True, exist_ok=True)
+    t = qein.set_param(text, "control", "calculation", "scf")
+    t = qein.set_param(t, "control", "outdir", str(wd) + "/")
+    t = qein.set_param(t, "control", "disk_io", "none")
+    t = qein.set_param(t, "system", "ecutwfc", 10.0)
+    t = qein.set_param(t, "system", "ecutrho", 40.0)
+    t = qein.remove_param(t, "system", "nbnd")
+    t = qein.set_param(t, "electrons", "electron_maxstep", 1)
+    t = qein.replace_card(t, "K_POINTS", "K_POINTS gamma\n")
+    (job.dir / "wyckoff.in").write_text(t)
+    mgr.run(job, "pw.x", job.dir / "wyckoff.in", job.dir / "wyckoff.out", 1, use_mpi=False)
+    out = (job.dir / "wyckoff.out").read_text(errors="replace")
+    if "site n." not in out:
+        raise RuntimeError("pw.x could not expand the Wyckoff positions (see wyckoff.out).")
+    fr = fdraman.qe_frame(out)
+    labels = fr["labels"]
+    # element of each species from its pseudopotential file name ("Ni.pbe-..." -> Ni), else from the label
+    el_of = {}
+    for sp in qein.species_list(qein.parse_input(text)):
+        m = re.match(r"([A-Za-z]{1,2})", sp["pseudo"])
+        e = m.group(1).capitalize() if m else ""
+        el_of[sp["label"]] = e if e in _ELEMENTS else e[:1]
+    sym = []
+    for lb in labels:
+        s = el_of.get(lb) or re.sub(r"[^A-Za-z]", "", lb)[:2].capitalize()
+        sym.append(s if s in _ELEMENTS else s[:1])
+    atoms = Atoms(sym, positions=fr["tau"] * fdraman.BOHR_A, cell=fr["cell"] * fdraman.BOHR_A, pbc=True)
+    atoms.info["labels"] = labels
+    atoms.info["space_group"] = qein.get(qein.parse_input(text), "system", "space_group")
+    shutil.rmtree(wd, ignore_errors=True)
+    return atoms
+
+
+_ELEMENTS = {"H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne", "Na", "Mg", "Al", "Si", "P", "S", "Cl", "Ar", "K", "Ca",
+             "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn", "Ga", "Ge", "As", "Se", "Br", "Kr", "Rb", "Sr", "Y",
+             "Zr", "Nb", "Mo", "Tc", "Ru", "Rh", "Pd", "Ag", "Cd", "In", "Sn", "Sb", "Te", "I", "Xe", "Cs", "Ba", "La",
+             "Ce", "Pr", "Nd", "Pm", "Sm", "Eu", "Gd", "Tb", "Dy", "Ho", "Er", "Tm", "Yb", "Lu", "Hf", "Ta", "W", "Re",
+             "Os", "Ir", "Pt", "Au", "Hg", "Tl", "Pb", "Bi", "Po", "At", "Rn", "Fr", "Ra", "Ac", "Th", "Pa", "U", "Np", "Pu"}
+
+
 def is_molecule(text: str) -> bool:
     """Isolated molecule or cluster in a box: an empty gap of at least 6 Angstrom along all three axes."""
     try:
@@ -618,10 +792,12 @@ def run_pipeline(mgr: Manager, job: Job):
         calc = str(qein.get(parsed, "control", "calculation", "scf")).lower()
         if calc != "scf":       # relax/vc-relax run in their own step; scf.in then gets the relaxed structure
             t = qein.set_param(t, "control", "calculation", "scf")
-        t, sg_note = qein.explicit_structure(t)   # crystal_sg -> explicit ibrav = 0 cell used by every step
-        if sg_note:
-            job.log(sg_note)
-            results["structure_note"] = sg_note
+        wyckoff = qein.has_wyckoff(t)
+        if not wyckoff:
+            t, sg_note = qein.explicit_structure(t)   # crystal_sg -> explicit ibrav = 0 cell used by every step
+            if sg_note:
+                job.log(sg_note)
+                results["structure_note"] = sg_note
         scf_in.write_text(t)
         names = [s["pseudo"] for s in qein.species_list(parsed)]
         extra = []
@@ -635,7 +811,27 @@ def run_pipeline(mgr: Manager, job: Job):
         job.scratch.mkdir(parents=True, exist_ok=True)
         job.log(f"Scratch (outdir) folder: {outdir}")
         job.log(f"Pseudopotentials ready: {', '.join(names)}")
+        if wyckoff:
+            atoms = expand_wyckoff(mgr, job, t)
+            t2, sg_note = qein.explicit_structure(t, atoms)
+            sg_note = "Wyckoff positions expanded by pw.x: " + sg_note.split(": ", 1)[1].replace(" in the conventional cell", "")
+            job.log(sg_note)
+            results["structure_note"] = sg_note
+            scf_in.write_text(t2)
     _timed(job, "prepare", prepare)
+
+    # ---- Hubbard U from linear response (hp.x): replaces the HUBBARD card's values before anything else runs
+    if any(s["name"] == "hp" for s in st["steps"]):
+        try:
+            run_hp(mgr, job, scf_in, prefix, opts, np_, results)
+        except Exception as e:
+            if job.cancelled:
+                raise
+            job.log(f"Hubbard U from hp.x failed: {e} The input's U values are used.")
+            for s_ in ("hp_scf", "hp"):
+                cur = next((x for x in job.load()["steps"] if x["name"] == s_), {})
+                if cur.get("status") in ("pending", "running"):
+                    job.step(s_, status="failed", error=f"{e} The input's U values are used instead.")
 
     # ---- relaxation: every later step (SCF, bands, DOS, phonons, IR/Raman, UV-Vis, NMR) uses the relaxed structure
     rmode = st.get("relax_mode")
@@ -679,8 +875,18 @@ def run_pipeline(mgr: Manager, job: Job):
     # For relax/vc-relax the later steps use the relaxed structure (QE reads it from the save dir).
     base_calc_text = scf_text_final
 
+    molecule = is_molecule(base_calc_text)
+    if molecule:
+        msg = ("Molecule in a box (vacuum on all sides): a band structure has no meaning (all bands are flat), "
+               "so it is skipped. The DOS shows the molecular levels; vibrations come from IR & Raman.")
+        for s_ in ("bands", "bandsx"):
+            if any(s["name"] == s_ for s in st["steps"]):
+                job.step(s_, status="skipped", error=msg)
+        if any(s["name"] == "bands" for s in st["steps"]):
+            job.log(msg)
+
     # ---- bands
-    if any(s["name"] == "bands" for s in st["steps"]):
+    if not molecule and any(s["name"] == "bands" for s in st["steps"]):
         def bands():
             atoms = qein.read_structure(base_calc_text)
             path = (opts.get("kpath") or "").strip() or None
@@ -765,7 +971,26 @@ def run_pipeline(mgr: Manager, job: Job):
                     job.step(name, status="failed", error=str(e))
 
     # ---- phonons
-    if opts.get("phonons"):
+    if opts.get("phonons") and molecule:
+        msg = ("Molecule in a box: a phonon dispersion is meaningless (the q-grid only couples copies of the molecule "
+               "through vacuum). Tick IR & Raman for the vibrational frequencies at Γ instead.")
+        for s_ in ("ph_scf", "ph", "q2r", "matdyn"):
+            job.step(s_, status="skipped", error=msg)
+        job.log(msg)
+    elif opts.get("phonons") and opts.get("qha"):
+        try:
+            run_phonons(mgr, job, base_calc_text, prefix, opts, np_)
+            _timed(job, "qha", lambda: run_qha(mgr, job, base_calc_text, prefix, opts, np_))
+        except Exception as e:
+            if job.cancelled:
+                raise
+            job.log(f"Phonons / quasi-harmonic stopped: {e}")
+            for s_ in ("ph_scf", "ph", "q2r", "matdyn", "qha"):
+                cur = next((x for x in job.load()["steps"] if x["name"] == s_), {})
+                if cur.get("status") in ("pending", "running"):
+                    job.step(s_, status="skipped" if cur.get("status") == "pending" else "failed",
+                             **({} if cur.get("status") == "pending" else {"error": str(e)}))
+    elif opts.get("phonons"):
         try:
             run_phonons(mgr, job, base_calc_text, prefix, opts, np_)
         except Exception as e:
@@ -908,6 +1133,82 @@ def run_phonons(mgr: Manager, job: Job, text: str, prefix: str, opts: dict, np_:
     _timed(job, "matdyn", matdyn)
 
 
+def run_qha(mgr: Manager, job: Job, text: str, prefix: str, opts: dict, np_: int):
+    """Phonons at the other volumes of qha.STRAINS (the main phonon run is the unstrained one).
+    Per volume: relax the positions at fixed cell, tight SCF, ph.x, q2r.x, matdyn.x on a uniform mesh."""
+    from . import qha
+    qd = job.dir / "qha"
+    qd.mkdir(exist_ok=True)
+    atoms = qein.read_structure(text)
+    q = [int(x) for x in (opts.get("ph_qgrid") or default_qgrid(atoms))]
+    mesh = qein.kgrid_for_density(atoms, 16 if len(atoms) <= 8 else 8)
+    vols = []
+    for i, s in enumerate(qha.STRAINS):
+        if abs(s) < 1e-12:
+            vols.append({"strain": s, "dir": "phonon", "scf": "phonon/scf.out", "mesh": f"phonon/{prefix}.mesh.freq"})
+            continue
+        vd = qd / f"v{i}"
+        vd.mkdir(exist_ok=True)
+        sc = job.scratch / "qha" / f"v{i}"
+        sc.mkdir(parents=True, exist_ok=True)
+        out_dir = str(sc) + "/"
+        t = qha.scaled_input(text, s)
+        t = qein.set_param(t, "control", "pseudo_dir", "../../pseudos/")
+        t = _no_gamma_tricks(job, t, f"qha v{i}")
+        job.log(f"Quasi-harmonic volume {i + 1}/{len(qha.STRAINS)}: linear strain {s:+.0%} "
+                f"(V × {(1 + s) ** 3:.3f}), relax positions, SCF, ph.x {q[0]}x{q[1]}x{q[2]}")
+        # positions at this volume (internal coordinates can change with the cell)
+        (vd / "relax.in").write_text(relax_input(t, "relax", out_dir))
+        rc = mgr.run(job, "pw.x", vd / "relax.in", vd / "relax.out", np_, cwd=vd)
+        if re.search(r"^!", (vd / "relax.out").read_text(errors="replace"), re.M):
+            t, _ = relaxed_input(t, vd / "relax.out", "relax")
+            t = qein.set_param(t, "control", "pseudo_dir", "../../pseudos/")
+        t = qein.set_param(t, "control", "calculation", "scf")
+        t = qein.set_param(t, "control", "outdir", out_dir)
+        t = qein.set_param(t, "control", "tprnfor", True)
+        t = qein.set_param(t, "electrons", "conv_thr", 1e-12 * max(1, len(atoms)))
+        (vd / "scf.in").write_text(t)
+        rc = mgr.run(job, "pw.x", vd / "scf.in", vd / "scf.out", np_, cwd=vd)
+        _check(job, "qha", vd / "scf.out", rc)
+        (vd / "ph.in").write_text(phonon.ph_input(prefix, out_dir, q))
+        rc = mgr.run(job, "ph.x", vd / "ph.in", vd / "ph.out", np_, cwd=vd)
+        _check(job, "qha", vd / "ph.out", rc)
+        (vd / "q2r.in").write_text(phonon.q2r_input(prefix))
+        rc = mgr.run(job, "q2r.x", vd / "q2r.in", vd / "q2r.out", 1, use_mpi=False, cwd=vd)
+        _check(job, "qha", vd / "q2r.out", rc)
+        (vd / "matdyn_mesh.in").write_text(phonon.matdyn_mesh_input(prefix, mesh))
+        rc = mgr.run(job, "matdyn.x", vd / "matdyn_mesh.in", vd / "matdyn_mesh.out", 1, use_mpi=False, cwd=vd)
+        _check(job, "qha", vd / "matdyn_mesh.out", rc)
+        shutil.rmtree(sc, ignore_errors=True)
+        vols.append({"strain": s, "dir": f"qha/v{i}", "scf": f"qha/v{i}/scf.out", "mesh": f"qha/v{i}/{prefix}.mesh.freq"})
+        (qd / "volumes.json").write_text(json.dumps(vols, indent=1))
+    (qd / "volumes.json").write_text(json.dumps(vols, indent=1))
+
+
+def analyse_qha(d: Path) -> dict | None:
+    from . import qha
+    vf = d / "qha" / "volumes.json"
+    if not vf.exists():
+        return None
+    vols = json.loads(vf.read_text())
+    if len(vols) < len(qha.STRAINS):
+        return {"partial": f"{len(vols)} of {len(qha.STRAINS)} volumes"}
+    V, E0, Fv, Cv, T, natoms = [], [], [], [], None, None
+    for v in sorted(vols, key=lambda x: x["strain"]):
+        so = qeout.parse_pw((d / v["scf"]).read_text(errors="replace"))
+        natoms = so["nat"]
+        V.append(so["volume_bohr3"] * qha_bohr3_A3)
+        E0.append(so["energy_ry"] * qha.RY_EV)
+        th = phonon.thermodynamics_modes(phonon.parse_freq(d / v["mesh"])["freq"], natoms)
+        T = th["T"]
+        Fv.append([f * 1000 / phonon.EV_JMOL * natoms for f in th["F"]])   # kJ/mol of atoms -> eV per cell
+        Cv.append(th["Cv"])
+    return qha.analyse(V, E0, Fv, Cv, T, natoms)
+
+
+qha_bohr3_A3 = 0.529177210903 ** 3
+
+
 def analyse_phonons(d: Path, prefix: str, symbols: list[str]) -> dict | None:
     pd = d / "phonon"
     fq = pd / f"{prefix}.freq"
@@ -1020,6 +1321,66 @@ def run_spectra(mgr: Manager, job: Job, text: str, prefix: str, scf_res: dict, n
         rc = mgr.run(job, "dynmat.x", sd / "dynmat_lo.in", sd / "dynmat_lo.out", 1, use_mpi=False, cwd=sd)
         _check(job, "dynmat", sd / "dynmat_lo.out", rc, required=False)
     _timed(job, "dynmat", dyn)
+
+    opts = job.load().get("options", {})
+    if raman or not opts.get("fd_raman", True):
+        job.step("fd_raman", status="skipped",
+                 error="Raman tensors came from ph.x (DFPT)." if raman else "Switched off.")
+        return
+    try:
+        _timed(job, "fd_raman", lambda: run_fd_raman(mgr, job, sd, scratch, prefix, np_))
+    except Exception as e:
+        if job.cancelled:
+            raise
+        job.step("fd_raman", status="failed", error=str(e))
+        job.log(f"Finite-difference Raman stopped: {e}")
+
+
+def run_fd_raman(mgr: Manager, job: Job, sd: Path, scratch: Path, prefix: str, np_: int):
+    """Raman activities from eps_inf at +-h along every optical Gamma mode (see fdraman.py).
+    Two pw.x SCF + ph.x (epsil only) runs per mode; results go to spectra/fdraman.json."""
+    import numpy as _np
+    from . import fdraman as fd
+    fdd = sd / "fd"
+    fdd.mkdir(exist_ok=True)
+    out_dir = str(scratch / "fd") + "/"
+    scf_in = (sd / "scf.in").read_text()
+    frame = fd.qe_frame((sd / "scf.out").read_text(errors="replace"))
+    masses = fd.parse_dyn_header(sd / f"{prefix}.dynG")["masses"]
+    modes = [m for m in fd.parse_modes(sd / f"{prefix}.modes") if m["freq_cm1"] > 10]
+    vol = abs(_np.linalg.det(frame["cell"])) * fd.BOHR_A ** 3
+    res_file = fdd.parent / "fdraman.json"
+    done = json.loads(res_file.read_text()) if res_file.exists() else {}
+    job.log(f"Finite-difference Raman: {len(modes)} optical modes, 2 displacements each "
+            f"(largest atom shift {fd.MAX_DISP_A} A), pw.x + ph.x epsil per displacement.")
+    for i, m in enumerate(modes):
+        key = str(m["mode"])
+        if key in done:
+            continue
+        h, unit = fd.step_for(m["disp"], masses)
+        eps = {}
+        for sgn in (1, -1):
+            tag = f"m{m['mode']}{'p' if sgn > 0 else 'm'}"
+            t = fd.displaced_input(scf_in, frame, sgn * h * unit / fd.BOHR_A)
+            t = qein.set_param(t, "control", "outdir", out_dir)
+            t = qein.set_param(t, "control", "pseudo_dir", "../../pseudos/")
+            (fdd / f"{tag}.scf.in").write_text(t)
+            rc = mgr.run(job, "pw.x", fdd / f"{tag}.scf.in", fdd / f"{tag}.scf.out", np_, cwd=fdd)
+            if rc != 0 or "JOB DONE" not in (fdd / f"{tag}.scf.out").read_text(errors="replace"):
+                raise RuntimeError(f"pw.x failed for displacement {tag} (spectra/fd/{tag}.scf.out)")
+            (fdd / f"{tag}.ph.in").write_text(fd.ph_eps_input(prefix, out_dir))
+            rc = mgr.run(job, "ph.x", fdd / f"{tag}.ph.in", fdd / f"{tag}.ph.out", np_, cwd=fdd)
+            e = fd.parse_eps((fdd / f"{tag}.ph.out").read_text(errors="replace"))
+            if e is None:
+                raise RuntimeError(f"ph.x gave no dielectric tensor for {tag} (spectra/fd/{tag}.ph.out)")
+            eps[sgn] = e
+        r = fd.activity(eps[1], eps[-1], h, vol)
+        r.update(freq_cm1=m["freq_cm1"], step_amu_A=h)
+        done[key] = r
+        res_file.write_text(json.dumps(done, indent=1))
+        job.log(f"  mode {m['mode']} ({m['freq_cm1']:.1f} cm-1): activity {r['raman']:.3f} A^4/amu, "
+                f"depol {r['depol']:.2f}  [{i + 1}/{len(modes)}]")
+    shutil.rmtree(scratch / "fd", ignore_errors=True)
 
 
 # --------------------------------------------------------------------------- UV-Vis
@@ -1462,8 +1823,15 @@ def analyse_job(job: Job) -> dict:
         ph = analyse_phonons(d, prefix, res.get("structure", {}).get("symbols", []))
         if ph:
             res["phonons"] = ph
+            ph["natoms"] = nat
     except Exception as e:
         res["phonons_error"] = str(e)
+    try:
+        q = analyse_qha(d)
+        if q:
+            res["qha"] = q
+    except Exception as e:
+        res["qha_error"] = str(e)
     # NMR
     nd = d / "nmr"
     if (nd / "skipped.txt").exists():
@@ -1495,7 +1863,10 @@ def analyse_job(job: Job) -> dict:
     # checks
     checks = []
     for out in (sorted(d.glob("*.out")) + sorted(d.glob("conv_*/*/scf.out")) + sorted(d.glob("phonon/*.out"))
-                + sorted(d.glob("spectra/*.out")) + sorted(d.glob("uvvis/*.out")) + sorted(d.glob("nmr/*.out"))):
+                + sorted(d.glob("spectra/*.out")) + sorted(d.glob("uvvis/*.out")) + sorted(d.glob("nmr/*.out"))
+                + sorted(d.glob("hubbard/*.out")) + sorted(d.glob("qha/v*/*.out"))):
+        if out.name == "wyckoff.out":      # deliberately stopped after one iteration (structure expansion only)
+            continue
         txt = out.read_text(errors="replace")
         rel = str(out.relative_to(d))
         if "JOB DONE" not in txt:
@@ -1506,6 +1877,21 @@ def analyse_job(job: Job) -> dict:
         checks.append({"level": "warn", "msg": f"Total force {summary['total_force']:.4f} Ry/bohr: the structure is not relaxed."})
     if summary.get("pressure_kbar") is not None and abs(summary["pressure_kbar"]) > 10:
         checks.append({"level": "info", "msg": f"Pressure {summary['pressure_kbar']:.1f} kbar: the lattice constant is not at equilibrium for this functional/cutoff."})
+    q = res.get("qha")
+    if q and q.get("partial"):
+        checks.append({"level": "warn", "msg": f"Quasi-harmonic run incomplete ({q['partial']}): no thermal expansion."})
+    elif q:
+        checks.append({"level": "info", "msg": (
+            f"Quasi-harmonic: linear thermal expansion at 300 K {q['alpha_lin_300'] * 1e6:.2f} ×10⁻⁶ /K, "
+            f"V(300 K) {q['V_300_A3']:.3f} Å³ vs static {q['V0_static_A3']:.3f} Å³ per cell, "
+            f"B(300 K) {q['B_300_GPa']:.1f} GPa (static {q['B0_static_GPa']:.1f}). Isotropic scaling of the cell.")})
+    if (d / "hubbard" / "hubbard.json").exists():
+        hj = json.loads((d / "hubbard" / "hubbard.json").read_text())
+        res["hubbard_hp"] = hj
+        checks.append({"level": "info", "msg": "Hubbard U computed with hp.x (linear response, q-grid "
+                       + "×".join(map(str, hj["qgrid"])) + "): " + ", ".join(
+                           f"{v['manifold']} {v['U_hp_eV']:.2f} eV (input {v['U_input_eV']:g})" for v in hj["values"]
+                           if v.get("U_hp_eV") is not None) + ". All results use these values."})
     if (d / "relax.json").exists():
         rx = json.loads((d / "relax.json").read_text())
         res["relax"] = rx
@@ -1567,8 +1953,12 @@ def analyse_job(job: Job) -> dict:
         checks.append({"level": "info", "msg": (
             f"Born effective charges sum to {sp['born_sum']:.3f} instead of 0 (acoustic sum rule); the IR intensities apply "
             "the sum rule, but a higher ecutwfc or denser k-grid would make the raw charges more accurate.")})
-    if sp.get("reason"):
-        checks.append({"level": "info", "msg": f"Raman not calculated: {sp['reason']} IR was calculated."})
+    if sp.get("raman_method"):
+        checks.append({"level": "info", "msg": f"Raman activities from {sp['raman_method']}: ph.x has no Raman tensors "
+                                               "for this functional/pseudopotentials, so ε∞ was differentiated along each mode."})
+    elif sp.get("reason"):
+        extra = f" Finite-difference Raman covered {sp['raman_partial']} only." if sp.get("raman_partial") else ""
+        checks.append({"level": "info", "msg": f"Raman not calculated: {sp['reason']} IR was calculated.{extra}"})
     if sp.get("skipped"):
         checks.append({"level": "info", "msg": sp["skipped"]})
     nm = res.get("nmr") or {}
