@@ -41,6 +41,13 @@
             <option value="pbe-paw">PBE PAW (for NMR)</option>
             <option value="lda-nc">LDA norm-conserving (for Raman, UV-Vis)</option>
             <option value="pbe-so">PBE + spin-orbit (fully relativistic)</option></select></label>
+          <label title="Isolated molecule: one whole molecule is cut out of a molecular crystal (bonds followed across the cell edges) and centred in a vacuum box, Γ point only.">Structure <select id="cif-struct">
+            <option value="crystal">crystal (periodic)</option>
+            <option value="molecule">isolated molecule in vacuum box</option></select></label>
+          <span id="cif-mol-opts" hidden>
+            <label>vacuum <input id="cif-vac" type="number" value="10" min="6" step="1" style="width:60px"> Å</label>
+            <label title="When the cell holds different molecules (co-crystal, solvent): which one, largest first.">Molecule # <input id="cif-molidx" type="number" value="1" min="1" step="1" style="width:50px"></label>
+          </span>
           <label>Material <select id="cif-occ">
             <option value="smearing">metal / unknown (smearing)</option>
             <option value="fixed">insulator / semiconductor (fixed)</option></select></label>

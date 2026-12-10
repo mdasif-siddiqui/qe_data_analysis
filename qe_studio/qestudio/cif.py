@@ -224,13 +224,65 @@ def parse_hubbard(spec: str) -> dict[str, float]:
     return out
 
 
+def find_molecules(atoms, mult: float = 1.15) -> list[dict]:
+    """Split a periodic crystal into whole molecules. Atoms are bonded when closer than the sum of their covalent
+    radii x mult (ASE natural cutoffs); bonds are followed across cell boundaries, so a molecule cut by the cell
+    edge comes out whole (unwrapped Cartesian positions). Raises ValueError if a bonded group connects to its own
+    periodic image: then the crystal is an extended network or polymer, not a molecular crystal.
+    Returns [{"indices": [...], "positions": (n,3) array, "formula": str}], largest molecule first."""
+    from ase.neighborlist import NeighborList, natural_cutoffs
+    nl = NeighborList(natural_cutoffs(atoms, mult=mult), self_interaction=False, bothways=True, skin=0.0)
+    nl.update(atoms)
+    cell = atoms.cell.array
+    seen: dict[int, np.ndarray] = {}
+    mols = []
+    for start in range(len(atoms)):
+        if start in seen:
+            continue
+        seen[start] = np.zeros(3, int)
+        comp, stack = [start], [start]
+        while stack:
+            i = stack.pop()
+            idx, offs = nl.get_neighbors(i)
+            for j, o in zip(idx, offs):
+                off = seen[i] + o
+                if j not in seen:
+                    seen[j] = off
+                    comp.append(j)
+                    stack.append(j)
+                elif not np.array_equal(seen[j], off):
+                    raise ValueError(
+                        f"Atom {atoms[j].symbol}{j + 1} is bonded to its own periodic image: this crystal is an extended "
+                        "network, polymer or ionic solid (bonds run through the whole crystal), not separate molecules, "
+                        "so no isolated molecule can be cut out of it. Use 'crystal (periodic)'.")
+        comp.sort()
+        pos = np.array([atoms.positions[k] + seen[k] @ cell for k in comp])
+        sub = atoms[comp]
+        mols.append({"indices": comp, "positions": pos, "formula": sub.get_chemical_formula(mode="hill")})
+    mols.sort(key=lambda m: (-len(m["indices"]), m["formula"], m["indices"][0]))
+    return mols
+
+
+def molecule_in_box(atoms, mol: dict, vacuum: float):
+    """The molecule centred in an orthorhombic box with at least `vacuum` Angstrom between periodic images."""
+    from ase import Atoms
+    pos = mol["positions"]
+    extent = pos.max(axis=0) - pos.min(axis=0)
+    box = extent + vacuum
+    centred = pos - (pos.max(axis=0) + pos.min(axis=0)) / 2 + box / 2
+    return Atoms([atoms[i].symbol for i in mol["indices"]], positions=centred, cell=np.diag(box), pbc=True), extent
+
+
 def cif_to_scf(cif_text: str, functional: str = "pbe", primitive: bool = True, occupations: str = "smearing",
                kspacing: float = 0.25, prefix: str | None = None, download: bool = True, spin: str = "auto",
-               hubbard: str = "auto", mag_axis: str = "z") -> dict:
+               hubbard: str = "auto", mag_axis: str = "z", molecule: bool = False, vacuum: float = 10.0,
+               mol_index: int = 1) -> dict:
     """Returns {"text": scf input, "info": {...}, "warnings": [...]}.
 
     hubbard: "auto" (Materials Project U for V, Cr, Mn, Fe, Co, Ni, Mo, W in oxides and fluorides), "off",
-    or explicit values such as "Ni=6.2, Fe=5.3" (eV)."""
+    or explicit values such as "Ni=6.2, Fe=5.3" (eV).
+    molecule: cut one whole molecule (number mol_index, largest first) out of a molecular crystal and put it in
+    a vacuum box with `vacuum` Angstrom between images; Gamma-point sampling."""
     from ase.io import read
     from ase import Atoms
     warnings: list[str] = []
@@ -247,6 +299,47 @@ def cif_to_scf(cif_text: str, functional: str = "pbe", primitive: bool = True, o
         atoms = atoms[0]
     warnings += _cif_checks(cif_text, atoms)
     info: dict = {"formula_cif": atoms.get_chemical_formula(mode="hill"), "natoms_cif": len(atoms)}
+    radical = False
+    if molecule:
+        if vacuum < 6:
+            raise ValueError("Use at least 6 Å of vacuum between the molecule and its periodic images (10 Å is typical).")
+        mols = find_molecules(atoms)
+        counts: dict[str, int] = {}
+        for m in mols:
+            counts[m["formula"]] = counts.get(m["formula"], 0) + 1
+        info["molecules_in_cell"] = ", ".join(f"{n} × {f}" for f, n in counts.items())
+        if not 1 <= mol_index <= len(mols):
+            raise ValueError(f"Molecule {mol_index} does not exist: the cell has {len(mols)} molecules "
+                             f"({info['molecules_in_cell']}).")
+        mol = mols[mol_index - 1]
+        if len(mol["indices"]) == 1 and len(mols) == len(atoms):
+            warnings.append("No bonds were found between any atoms: this looks like an ionic or atomic crystal, not a "
+                            "molecular one. The 'molecule' is a single atom.")
+        kinds_f = list(counts)
+        if len(kinds_f) > 1:
+            warnings.append(f"The cell holds different molecules ({info['molecules_in_cell']}); molecule {mol_index} "
+                            f"({mol['formula']}) was taken. Choose another with 'Molecule #' (largest first).")
+        atoms, extent = molecule_in_box(atoms, mol, vacuum)
+        info["molecule"] = (f"{mol['formula']} (molecule {mol_index} of {len(mols)}), size "
+                            + " × ".join(f"{x:.1f}" for x in extent) + " Å, box "
+                            + " × ".join(f"{x:.1f}" for x in atoms.cell.lengths()) + f" Å ({vacuum:g} Å vacuum)")
+        syms = set(atoms.get_chemical_symbols())
+        if "C" in syms and "H" not in syms:
+            warnings.append("The molecule has carbon but no hydrogen. X-ray CIFs often leave hydrogen atoms out; add "
+                            "them (e.g. in Avogadro or VESTA) before calculating, or the molecule is a radical.")
+        from ase.data import atomic_numbers as _an
+        radical = sum(_an[s] for s in atoms.get_chemical_symbols()) % 2 == 1
+        if radical:
+            warnings.append("Odd number of electrons (a radical, or missing hydrogen atoms): spin-polarised with "
+                            "tot_magnetization = 1.")
+        if spin == "afm":
+            warnings.append("Antiferromagnetic start ignored for an isolated molecule.")
+            spin = "auto"
+        occupations = "fixed"
+        primitive = False
+        warnings.append("Isolated molecule: Γ point only, fixed occupations. Bands and phonon dispersion are skipped "
+                        "for molecules; SCF, relaxation (use 'relax', not 'vc-relax'), IR and Raman work. Check that "
+                        "the energy no longer changes with more vacuum.")
 
     # species per atom: normally the element; for antiferromagnets each CIF site label of a magnetic element
     # becomes its own species (Ni1, Ni2, ...), with alternating starting moments
@@ -275,6 +368,8 @@ def cif_to_scf(cif_text: str, functional: str = "pbe", primitive: bool = True, o
     sp_el = {sp: el for sp, el in zip(species, symbols)}
     try:
         import spglib
+        if molecule:
+            raise ImportError       # a molecule in a box: no space group, no primitive cell
         cell = (atoms.cell.array, atoms.get_scaled_positions(), [type_id[s] for s in species])
         ds = spglib.get_symmetry_dataset(cell, symprec=1e-3)
         if ds is not None:
@@ -289,7 +384,8 @@ def cif_to_scf(cif_text: str, functional: str = "pbe", primitive: bool = True, o
                 species = [inv[int(n)] for n in nums]
                 atoms = Atoms(symbols=[sp_el[s] for s in species], cell=lat, scaled_positions=pos, pbc=True)
     except ImportError:
-        warnings.append("spglib is not installed: the cell was not reduced and the space group is unknown.")
+        if not molecule:
+            warnings.append("spglib is not installed: the cell was not reduced and the space group is unknown.")
     info["natoms"] = len(atoms)
     info["formula"] = atoms.get_chemical_formula(mode="hill")
     elements = list(dict.fromkeys(atoms.get_chemical_symbols()))
@@ -343,17 +439,18 @@ def cif_to_scf(cif_text: str, functional: str = "pbe", primitive: bool = True, o
 
     # k-points from a target spacing (2*pi/a convention, 1/Angstrom)
     rec = np.linalg.norm(atoms.cell.reciprocal(), axis=1) * 2 * math.pi
-    grid = [max(1, int(math.ceil(b / kspacing))) for b in rec]
-    info["kgrid"] = grid
+    grid = [1, 1, 1] if molecule else [max(1, int(math.ceil(b / kspacing))) for b in rec]
+    info["kgrid"] = "Γ only" if molecule else grid
 
     prefix = prefix or re.sub(r"[^\w]", "", info["formula"]) or "pwscf"
     lines = ["&CONTROL", "  calculation = 'scf'", f"  prefix = '{prefix}'", "  outdir = './tmp/'",
-             "  pseudo_dir = './pseudos/'", "  tprnfor = .true.", "  tstress = .true.", "/", "&SYSTEM", "  ibrav = 0",
+             "  pseudo_dir = './pseudos/'", "  tprnfor = .true."] + ([] if molecule else ["  tstress = .true."]) + \
+            ["/", "&SYSTEM", "  ibrav = 0",
              f"  nat = {len(atoms)}", f"  ntyp = {len(species_list)}", f"  ecutwfc = {ecutwfc:g}", f"  ecutrho = {ecutrho:g}"]
     if occupations == "smearing":
         lines += ["  occupations = 'smearing'", "  smearing = 'mv'", "  degauss = 0.01"]
     mag = [el for el in elements if el in MAGNETIC]
-    polarised = spin in ("on", "afm") or (spin == "auto" and bool(mag))
+    polarised = spin in ("on", "afm") or (spin == "auto" and (bool(mag) or radical))
     if functional == "pbe-so":
         # spin-orbit: two-component spinors. A magnetic material gets non-collinear starting moments along the
         # chosen Cartesian axis: angle1 = polar angle from z, angle2 = azimuth from x (QE's convention); the down
@@ -397,10 +494,12 @@ def cif_to_scf(cif_text: str, functional: str = "pbe", primitive: bool = True, o
         if afm_sign:
             warnings.append("Antiferromagnetic start: " + ", ".join(f"{s} {'up' if v > 0 else 'down'}" for s, v in afm_sign.items())
                             + ". Check the moments in the results; a calculation can still end in another magnetic state.")
-        else:
+        elif not molecule:
             warnings.append(f"Spin-polarised with a ferromagnetic start on {', '.join(mag) or 'all atoms'}. For an "
                             "antiferromagnet choose Spin: antiferromagnetic and give the magnetic cell with separate site labels.")
-        if occupations != "smearing":
+        if occupations != "smearing" and molecule:
+            lines.append(f"  tot_magnetization = {1 if radical else 0}")
+        elif occupations != "smearing":
             lines.append("  tot_magnetization = 0")
             if not afm_sign:
                 warnings.append("Fixed occupations with nspin = 2 need a fixed total moment: tot_magnetization = 0 was set "
@@ -416,7 +515,7 @@ def cif_to_scf(cif_text: str, functional: str = "pbe", primitive: bool = True, o
     lines.append("ATOMIC_POSITIONS crystal")
     for s, p in zip(species, atoms.get_scaled_positions(wrap=True)):
         lines.append(f"  {s:3s} " + " ".join(f"{x:13.9f}" for x in p))
-    lines += ["K_POINTS automatic", "  {} {} {} 0 0 0".format(*grid)]
+    lines += ["K_POINTS gamma"] if molecule else ["K_POINTS automatic", "  {} {} {} 0 0 0".format(*grid)]
 
     # DFT+U (Dudarev, ortho-atomic projectors, QE 7 HUBBARD card)
     hub = str(hubbard or "auto").strip()
@@ -456,7 +555,7 @@ def cif_to_scf(cif_text: str, functional: str = "pbe", primitive: bool = True, o
                         "and NMR with +U are not tested.")
     else:
         info["hubbard"] = "none"
-    if occupations == "fixed":
+    if occupations == "fixed" and not molecule:
         warnings.append("Fixed occupations: correct only for insulators and semiconductors. Use smearing for metals.")
     if functional == "lda-nc":
         warnings.append("For IR/Raman (and phonons) choose 'relax first: vc-relax' under SCF: at the experimental "

@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -68,14 +69,77 @@ def find(name: str, extra: list[Path] | None = None) -> Path | None:
     return None
 
 
+_online: dict[str, bool] = {}
+
+
+def exists_online(name: str) -> bool | None:
+    """True/False if the QE library has the file; None if it cannot be reached (offline)."""
+    if name in _online:
+        return _online[name]
+    req = urllib.request.Request(QE_URL.format(name=name), method="HEAD", headers={"User-Agent": "qe-studio"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            ok = r.status == 200
+    except urllib.error.HTTPError:
+        ok = False
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return None
+    _online[name] = ok
+    return ok
+
+
+# PSlibrary names: <El>.[rel-]<functional>-[<valence tag>-]<type>_psl.<version>.UPF, e.g. Te.pbe-n-kjpaw_psl.1.0.0.UPF
+PSL_RE = re.compile(r"^([A-Z][a-z]?)\.(rel-)?([a-z]+)-(?:([a-z]+)-)?(kjpaw|rrkjus|nc|mt|van)_psl\.([\d.]+)\.UPF$", re.I)
+PSL_TAGS = ["n", "dn", "spn", "spdn", "s", "sl", "nl", "dnl", "spnl", "spdnl", "sp", "spl", ""]
+PSL_VERSIONS = ["1.0.0", "0.3.1", "0.2.2", "0.2.1", "0.2", "0.1"]
+
+
+def alternatives(name: str) -> list[str]:
+    """PSlibrary files of the same element, functional, relativistic treatment and type (PAW / ultrasoft) as
+    `name`, nearest first: the same library version with another valence tag (1.0.0 is the most tested and
+    matches the other elements of an input), then the same tag in older versions, then anything else."""
+    m = PSL_RE.match(name)
+    if not m:
+        return []
+    el, rel, func, tag, kind, ver = m.groups()
+    rel, tag = rel or "", tag or ""
+
+    def mk(t, v):
+        return f"{el}.{rel}{func}-{t + '-' if t else ''}{kind}_psl.{v}.UPF"
+    out = [mk(t, ver) for t in PSL_TAGS if t != tag]
+    out += [mk(tag, v) for v in PSL_VERSIONS if v != ver]
+    out += [mk(t, v) for v in PSL_VERSIONS for t in PSL_TAGS]
+    return list(dict.fromkeys(n for n in out if n != name))
+
+
+def find_replacement(name: str) -> str | None:
+    """The nearest existing alternative to a pseudopotential name the QE library does not have: one already in
+    QE Studio's library first, else the first that exists online."""
+    alts = alternatives(name)
+    for a in alts:
+        if find(a):
+            return a
+    for a in alts:
+        if exists_online(a):
+            return a
+    return None
+
+
 def download(name: str) -> Path:
     name = safe_name(name)
     LIBRARY.mkdir(parents=True, exist_ok=True)
     dest = LIBRARY / name
     tmp = dest.with_suffix(dest.suffix + ".part")
     req = urllib.request.Request(QE_URL.format(name=name), headers={"User-Agent": "qe-studio"})
-    with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
-        shutil.copyfileobj(r, f)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+            shutil.copyfileobj(r, f)
+    except urllib.error.HTTPError as e:
+        tmp.unlink(missing_ok=True)
+        if e.code == 404:
+            raise FileNotFoundError(f"{name} is not in the QE pseudopotential library "
+                                    f"(pseudopotentials.quantum-espresso.org).") from None
+        raise RuntimeError(f"{name}: download from the QE library failed (HTTP {e.code}).") from None
     ok, why = is_valid_upf(tmp)
     if not ok:
         tmp.unlink(missing_ok=True)
@@ -86,12 +150,16 @@ def download(name: str) -> Path:
 
 def ensure(names: list[str], dest_dir: Path, extra: list[Path] | None = None,
            allow_download: bool = True, log=print) -> dict:
-    """Copy each pseudo into dest_dir. Returns {name: {"source":..., "z_valence":...}}."""
+    """Copy each pseudo into dest_dir. Returns {name: {"source":..., "z_valence":..., "replaced_by": ...}}.
+    A name the QE library does not have (e.g. a valence tag that does not exist for that element) is replaced by
+    the nearest existing PSlibrary file of the same element, functional and type; "replaced_by" then names it and
+    the caller must use that file name in ATOMIC_SPECIES."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     info = {}
-    for name in names:
+    for name in dict.fromkeys(names):
         name = safe_name(name)
         target = dest_dir / name
+        used = name
         if target.is_file() and is_valid_upf(target)[0]:
             src = "uploaded"
         else:
@@ -100,16 +168,29 @@ def ensure(names: list[str], dest_dir: Path, extra: list[Path] | None = None,
                 if not allow_download:
                     raise RuntimeError(f"Pseudopotential {name} not found. Upload it or enable automatic download.")
                 log(f"Downloading {name} from pseudopotentials.quantum-espresso.org ...")
-                p = download(name)
-                src = "downloaded from the QE library"
+                try:
+                    p = download(name)
+                    src = "downloaded from the QE library"
+                except FileNotFoundError as e:
+                    alt = find_replacement(name)
+                    if not alt:
+                        raise RuntimeError(f"{e} No similar file was found either; check the name or upload the "
+                                           f"file with the input.") from None
+                    p = find(alt) or download(alt)
+                    used = alt
+                    src = f"replacement for {name}, which the QE library does not have"
+                    log(f"{e} Using the nearest existing file instead: {alt}.")
             else:
                 src = str(p)
+            target = dest_dir / used
             shutil.copy2(p, target)
         # keep a copy in the library so later runs need no download/upload
         LIBRARY.mkdir(parents=True, exist_ok=True)
-        if not (LIBRARY / name).exists():
-            shutil.copy2(target, LIBRARY / name)
+        if not (LIBRARY / used).exists():
+            shutil.copy2(target, LIBRARY / used)
         info[name] = {"source": src, "z_valence": z_valence(target)}
+        if used != name:
+            info[name]["replaced_by"] = used
     return info
 
 

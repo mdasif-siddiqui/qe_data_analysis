@@ -272,6 +272,10 @@ async function convertCif() {
   fd.append("primitive", $("#cif-prim").checked ? "1" : "0");
   fd.append("spin", $("#cif-spin").value);
   fd.append("mag_axis", $("#cif-axis").value);
+  const isMol = $("#cif-struct").value === "molecule";
+  fd.append("molecule", isMol ? "1" : "0");
+  fd.append("vacuum", $("#cif-vac").value);
+  fd.append("mol_index", $("#cif-molidx").value);
   fd.append("hubbard", $("#cif-hub").value);
   $("#cif-info").textContent = "Converting… (finding pseudopotentials can take a few seconds)";
   $("#cif-msgs").innerHTML = "";
@@ -280,7 +284,8 @@ async function convertCif() {
   catch (e) { $("#cif-info").textContent = ""; $("#cif-msgs").innerHTML = `<div class="msg error"><span class="ic">✕</span><span>${esc(e.message)}</span></div>`; return; }
   const i = r.info;
   $("#cif-info").innerHTML = `${esc(i.formula)} · ${i.natoms} atoms${i.natoms !== i.natoms_cif ? ` (reduced from ${i.natoms_cif})` : ""}` +
-    `${i.spacegroup ? ` · space group ${esc(i.spacegroup)}` : ""} · ecutwfc ${i.ecutwfc} / ecutrho ${i.ecutrho} Ry · k-grid ${i.kgrid.join("×")}${i.spin ? ` · ${esc(i.spin)}` : ""}${i.hubbard && i.hubbard !== "none" ? ` · ${esc(i.hubbard)}` : ""}<br>` +
+    `${i.spacegroup ? ` · space group ${esc(i.spacegroup)}` : ""} · ecutwfc ${i.ecutwfc} / ecutrho ${i.ecutrho} Ry · k-points ${Array.isArray(i.kgrid) ? i.kgrid.join("×") : esc(i.kgrid)}${i.spin ? ` · ${esc(i.spin)}` : ""}${i.hubbard && i.hubbard !== "none" ? ` · ${esc(i.hubbard)}` : ""}<br>` +
+    (i.molecule ? `Molecule: ${esc(i.molecule)} · in the crystal cell: ${esc(i.molecules_in_cell)}<br>` : "") +
     Object.entries(i.pseudos).map(([el, n]) => `${esc(el)}: ${n ? esc(n) : "<b>none found</b>"}`).join(" · ");
   $("#cif-msgs").innerHTML = r.warnings.map((m) => `<div class="msg warn"><span class="ic">!</span><span>${esc(m)}</span></div>`).join("");
   editor.value = r.text;
@@ -296,7 +301,14 @@ function startCif(name, text) {
   convertCif();
 }
 $("#cif-go").addEventListener("click", convertCif);
-["#cif-func", "#cif-occ", "#cif-prim", "#cif-spin", "#cif-hub"].forEach((s) => $(s).addEventListener("change", convertCif));
+["#cif-func", "#cif-occ", "#cif-prim", "#cif-spin", "#cif-hub", "#cif-axis", "#cif-struct", "#cif-vac", "#cif-molidx"]
+  .forEach((s) => $(s).addEventListener("change", convertCif));
+$("#cif-struct").addEventListener("change", () => {
+  const mol = $("#cif-struct").value === "molecule";
+  $("#cif-mol-opts").hidden = !mol;
+  $("#cif-prim").disabled = mol;      // a molecule in a box has no primitive cell
+  $("#cif-occ").disabled = mol;       // molecules: fixed occupations
+});
 $("#cif-save").addEventListener("click", () => {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([editor.value], { type: "text/plain" }));

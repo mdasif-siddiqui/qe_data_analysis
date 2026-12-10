@@ -786,6 +786,21 @@ def run_hp(mgr: "Manager", job: Job, scf_in: Path, prefix: str, opts: dict, np_:
     _timed(job, "hp", hp)
 
 
+def replace_pseudo_names(text: str, repl: dict[str, str]) -> str:
+    """Swap pseudopotential file names in ATOMIC_SPECIES (label mass file)."""
+    parsed = qein.parse_input(text)
+    card = parsed["cards"].get("ATOMIC_SPECIES")
+    if not card:
+        return text
+    lines = []
+    for ln in card["lines"]:
+        p = ln.split()
+        if len(p) >= 3 and p[2] in repl:
+            p[2] = repl[p[2]]
+        lines.append("  " + " ".join(p))
+    return qein.replace_card(text, "ATOMIC_SPECIES", "ATOMIC_SPECIES\n" + "\n".join(lines) + "\n")
+
+
 def _wyckoff_input(text: str, outdir: Path) -> str:
     """Throw-away pw.x input that only expands crystal_sg Wyckoff letters: tiny cutoff, one SCF iteration."""
     t = qein.set_param(text, "control", "calculation", "scf")
@@ -937,7 +952,15 @@ def _timed(job: Job, name: str, fn):
     job.step(name, status="running", started=t0)
     job.update(current_step=name)
     job.log(f"--- {name} ---")
-    res = fn()
+    try:
+        res = fn()
+    except Exception as e:
+        # mark this step, not only the job, as failed (otherwise it stays "running" on the run page)
+        cur = next((s for s in job.load().get("steps", []) if s["name"] == name), {})
+        if cur.get("status") not in ("failed", "skipped"):
+            job.step(name, status="failed", error=str(e),
+                     seconds=round(time.time() - t0, 2))
+        raise
     cur = next((s for s in job.load().get("steps", []) if s["name"] == name), {})
     if cur.get("status") in ("failed", "skipped"):
         job.step(name, seconds=round(time.time() - t0, 2))
@@ -986,6 +1009,15 @@ def run_pipeline(mgr: Manager, job: Job):
         info = pseudos.ensure(names, d / "pseudos", extra=extra,
                               allow_download=opts.get("download_pseudos", True), log=job.log)
         results["pseudos"] = info
+        repl = {n: v["replaced_by"] for n, v in info.items() if v.get("replaced_by")}
+        if repl:
+            t = replace_pseudo_names(scf_in.read_text(), repl)
+            scf_in.write_text(t)
+            names = [repl.get(n, n) for n in names]
+            results["pseudo_note"] = ("Pseudopotential not in the QE library, replaced by the nearest existing "
+                                      "file of the same element, functional and type: "
+                                      + ", ".join(f"{a} → {b}" for a, b in repl.items()) + ".")
+            job.update(pseudo_note=results["pseudo_note"])
         shutil.rmtree(job.scratch, ignore_errors=True)  # never reuse a save dir from another run/version
         job.scratch.mkdir(parents=True, exist_ok=True)
         job.log(f"Scratch (outdir) folder: {outdir}")
@@ -2056,6 +2088,8 @@ def analyse_job(job: Job) -> dict:
         checks.append({"level": "warn", "msg": f"Total force {summary['total_force']:.4f} Ry/bohr: the structure is not relaxed."})
     if summary.get("pressure_kbar") is not None and abs(summary["pressure_kbar"]) > 10:
         checks.append({"level": "info", "msg": f"Pressure {summary['pressure_kbar']:.1f} kbar: the lattice constant is not at equilibrium for this functional/cutoff."})
+    if st.get("pseudo_note"):
+        checks.append({"level": "warn", "msg": st["pseudo_note"]})
     q = res.get("qha")
     if q and q.get("partial"):
         checks.append({"level": "warn", "msg": f"Quasi-harmonic run incomplete ({q['partial']}): no thermal expansion."})

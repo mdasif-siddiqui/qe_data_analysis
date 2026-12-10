@@ -179,6 +179,18 @@ def inspect():
                 src = "in QE Studio's pseudo library"
             elif found:
                 src = f"found in {found.parent}"
+            elif pseudos.exists_online(n) is False:
+                alt = pseudos.find_replacement(n)
+                if alt:
+                    src = f"not in the QE library; {alt} will be used instead"
+                    res.setdefault("warnings", []).append(
+                        f"{n} does not exist in the QE pseudopotential library. The nearest existing file of the same "
+                        f"element, functional and type, {alt}, will be used. Upload your own file to avoid this.")
+                else:
+                    src = "not in the QE library"
+                    res.setdefault("errors", []).append(
+                        f"{n} does not exist in the QE pseudopotential library and no similar file was found. "
+                        f"Check the name or upload the file.")
             else:
                 src = "will be downloaded from the QE library"
         avail.append({"name": n, "source": src, "label": s["label"]})
@@ -200,6 +212,9 @@ def convert_cif():
                            kspacing=float(request.form.get("kspacing") or 0.25),
                            spin=request.form.get("spin", "auto"),
                            mag_axis=request.form.get("mag_axis", "z"),
+                           molecule=request.form.get("molecule", "0") == "1",
+                           vacuum=float(request.form.get("vacuum") or 10),
+                           mol_index=int(request.form.get("mol_index") or 1),
                            hubbard=request.form.get("hubbard", "auto"))
     except ValueError as e:
         return jsonify({"error": str(e)}), 400

@@ -91,6 +91,10 @@ In short: **double-click → work in the browser → close the window.**
   results identical. Pools need more memory per process; if a run with pools crashes (for example, out of memory),
   it is repeated once without them. To override it, set `QE_STUDIO_NPOOL` (1 = off, N = fixed number of pools).
 - **Pseudopotentials:** downloaded from the QE library on first use and cached in `qe_studio/pseudo_library/`.
+  A file name the library does not have (for example `Te.pbe-dn-kjpaw_psl.1.0.0.UPF`: PSlibrary 1.0.0 has tellurium
+  only as `Te.pbe-n-kjpaw_psl.1.0.0.UPF`) is replaced by the nearest existing file of the same element, functional
+  and type (PAW or ultrasoft). The input preview warns about this before the run, and the run page says which file
+  was used. Upload your own file to avoid the replacement.
 - **Runs:** saved in `qe_studio/runs/`. Neither runs nor pseudopotentials are in the repository; to move old results
   to another PC, copy the `qe_studio\runs\` folder.
 
@@ -199,6 +203,18 @@ QE Studio works with any pw.x `scf.in`, not just the silicon example:
   - **Hubbard U:** *auto* (default) adds DFT+U to V, Cr, Mn, Fe, Co, Ni, Mo and W d states when the structure contains
     O or F (oxides and fluorides; U from common values, e.g. Ni 6.2, Fe 5.3, Mn 3.9 eV); *off* never adds it; or give
     values yourself, e.g. `Ni=6.2, Fe=5`. A warning names what was added.
+  - **Isolated molecule from a molecular crystal** (**Structure: isolated molecule in vacuum box**): atoms closer than
+    their covalent radii (×1.15) are bonded, and the bonds are followed across the cell edges, so a molecule that the
+    unit cell cuts in pieces comes out whole. The largest molecule is taken (**Molecule #** picks another when the
+    cell holds different ones, e.g. a co-crystal or solvent), centred in an orthorhombic box with **vacuum** Å
+    (default 10) between periodic images, with Γ-point sampling and fixed occupations. A molecule with an odd
+    number of electrons gets `nspin = 2` and `tot_magnetization = 1`. The converter stops with a message for
+    networks, polymers and ionic solids (diamond, NaF), where no molecule exists, and warns when a molecule has
+    carbon but no hydrogen (X-ray CIFs often omit hydrogen atoms).
+    Tested on CH₃–Te–Te–Te–CH₃ split across the cell edges of a monoclinic cell: bond lengths reproduced to
+    1.5×10⁻⁸ Å, box 19.0 × 12.4 × 11.8 Å. The relaxation (46 BFGS steps, 3 h 45 min on 4 cores) gave Te–Te 2.78 Å,
+    C–Te 2.18 Å, Te–Te–Te 92°. A relaxation keeps the symmetry of its start, so a molecule built perfectly planar stays
+    planar; a molecule taken from a real CIF starts from its measured (twisted) shape.
 - **Magnetic order:** after the SCF the moment on each site is read, and the run is labelled non-magnetic,
   ferromagnetic, antiferromagnetic or ferrimagnetic (shown in the Magnetisation tile with the per-site moments).
 - **IR & Raman spectra** (tick **IR & Raman**): `ph.x` at Γ with the dielectric tensor and Born effective charges
