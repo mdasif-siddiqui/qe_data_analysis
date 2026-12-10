@@ -30,3 +30,4 @@ MAX_QUEUE = _int("QE_STUDIO_MAX_QUEUE", 5 if PUBLIC else 1000)
 MAX_UPLOAD_MB = _int("QE_STUDIO_MAX_UPLOAD_MB", 20 if PUBLIC else 500)
 KEEP_DAYS = _int("QE_STUDIO_KEEP_DAYS", 3 if PUBLIC else 0)                 # delete older runs; 0 = keep
 MAX_NP = _int("QE_STUDIO_MAX_NP", 0)                                         # 0 = all available cores
+NPOOL = _int("QE_STUDIO_NPOOL", 0)       # k-point pools (-nk) for pw.x/ph.x/hp.x: 0 = automatic, 1 = off, N = fixed

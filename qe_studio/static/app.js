@@ -271,6 +271,7 @@ async function convertCif() {
   fd.append("kspacing", $("#cif-ksp").value);
   fd.append("primitive", $("#cif-prim").checked ? "1" : "0");
   fd.append("spin", $("#cif-spin").value);
+  fd.append("mag_axis", $("#cif-axis").value);
   fd.append("hubbard", $("#cif-hub").value);
   $("#cif-info").textContent = "Converting… (finding pseudopotentials can take a few seconds)";
   $("#cif-msgs").innerHTML = "";
@@ -416,7 +417,7 @@ $("#run").addEventListener("click", async () => {
     ecut_list: $("#o-ecut").value.trim(), k_list: $("#o-klist").value.trim(), conv_thr_mev: Number($("#o-thr").value) || 1,
     np: Number($("#o-np").value) || SYS.physical_cores, download_pseudos: $("#o-dl").checked,
     phonons: $("#o-ph").checked, spectra: $("#o-sp").checked,
-    nmr: $("#o-nmr").checked, relax: $("#o-relax").value, hp: $("#o-hp").checked, qha: $("#o-qha").checked,
+    nmr: $("#o-nmr").checked, relax: $("#o-relax").value, hp: $("#o-hp").checked, hp_cycles: Number($("#o-hpcyc").value) || 1, qha: $("#o-qha").checked,
     uvvis: $("#o-uv").checked, uv_scissor: Number($("#o-uvshift").value) || 0, uv_sigma: Number($("#o-uvsig").value) || 0.1,
     ph_qgrid: $("#o-qgrid").value.trim() ? $("#o-qgrid").value.trim().split(/[\s,x×]+/).map(Number) : null,
   };

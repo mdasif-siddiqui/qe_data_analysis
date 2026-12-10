@@ -70,6 +70,78 @@ def physical_cores() -> int:
     return max(1, n)
 
 
+POOL_PROGRAMS = ("pw.x", "ph.x", "hp.x")      # programs that take -nk (k-point pools)
+
+
+def kpoints_in_input(text: str) -> int | None:
+    """Estimate of the number of k-points pw.x will use for this input, or None if unknown. Automatic grids
+    are reduced with spglib, as pw.x does with the crystal symmetry. Only used to choose k-point pools; too
+    many pools make pw.x stop, and the run is then repeated without them."""
+    try:
+        parsed = qein.parse_input(text)
+        kc = parsed["cards"].get("K_POINTS")
+        if not kc:
+            return None
+        opt = (kc.get("option") or "tpiba").lower()
+        lines = [l for l in kc["lines"] if l.strip()]
+        # nspin = 2 doubles pw.x's printed count, but it is not added here: pw.x's symmetry reduction can be
+        # stronger than spglib's (NiO AFM: spglib 32, pw.x 16 per spin), so this stays a safe estimate.
+        if opt == "gamma":
+            return 1
+        if opt == "automatic":
+            import spglib
+            v = [int(x) for x in lines[0].split()[:6]]
+            atoms = qein.read_structure(text)
+            labels = atoms.info.get("labels") or atoms.get_chemical_symbols()
+            kinds = sorted(set(labels), key=labels.index)
+            cell = (atoms.cell[:], atoms.get_scaled_positions(), [kinds.index(l) for l in labels])
+            mapping, _ = spglib.get_ir_reciprocal_mesh(v[:3], cell, is_shift=v[3:6])
+            return len(np.unique(mapping))
+        n = int(lines[0].split()[0])
+        if opt.endswith("_b"):                     # path: points between corners from the weights
+            n = sum(int(float(l.split()[3])) for l in lines[1:n]) + 1
+        return n
+    except Exception:
+        return None
+
+
+def kpoints_from_pw_output(folder: Path) -> int | None:
+    """k-points of the most recent pw.x output in a folder (for ph.x / hp.x, which reuse that run)."""
+    best = None
+    for f in folder.glob("*.out"):
+        try:
+            with open(f, errors="replace") as fh:
+                head = fh.read(200_000)
+        except OSError:
+            continue
+        if "Program PWSCF" not in head:
+            continue
+        m = re.search(r"number of k points=\s*(\d+)", head)
+        if m and (best is None or f.stat().st_mtime > best[0]):
+            best = (f.stat().st_mtime, int(m.group(1)))
+    return best[1] if best else None
+
+
+MIN_PROCS_PER_POOL = 4
+
+
+def choose_pools(np_: int, nks: int | None, min_per_pool: int = MIN_PROCS_PER_POOL) -> int:
+    """k-point pools for np_ MPI processes: the largest divisor of np_ that is not above the number of k-points
+    and leaves at least min_per_pool processes per pool.
+    Pools split the k-points between groups of processes. In an SCF (and ph.x / hp.x) every pool repeats the
+    charge-density work on the full dense grid, so with few cores one process per pool was slower (NiO on a 4-core
+    laptop: 4 pools 25% slower per SCF iteration, 70% more memory per process); from about 8 cores pools of 4
+    processes pay off. Non-self-consistent runs (nscf, bands) have no density work: there 4 pools of one process
+    were 9% faster for NiO on 4 cores, with identical results."""
+    if config.NPOOL >= 1:
+        n = min(config.NPOOL, np_)
+        return n if np_ % n == 0 else 1
+    if np_ <= 1 or not nks or nks <= 1:
+        return 1
+    return max(d for d in range(1, np_ + 1)
+               if np_ % d == 0 and d <= nks and np_ // d >= min(min_per_pool, np_))
+
+
 def exe(name: str) -> str:
     p = QE_BIN / name
     return str(p) if p.exists() else (shutil.which(name) or name)
@@ -193,8 +265,35 @@ class Manager:
             cwd: Path | None = None, gipaw: bool = False) -> int:
         """Run a QE program, input via -in (pw.x, gipaw.x) or stdin (post-processing).
 
-        gipaw=True runs the self-built pw.x/gipaw.x from ~/gipaw/bin with their own MPI (build_gipaw.sh)."""
+        gipaw=True runs the self-built pw.x/gipaw.x from ~/gipaw/bin with their own MPI (build_gipaw.sh).
+        pw.x, ph.x and hp.x get k-point pools (-nk) when there are enough k-points; if a run with pools fails
+        (e.g. out of memory), it is repeated once without them."""
         cwd = cwd or job.dir
+        npool = 1
+        if program in POOL_PROGRAMS and use_mpi and np_ > 1 and not gipaw and self.launcher != "serial":
+            min_pp = MIN_PROCS_PER_POOL
+            if program == "pw.x":
+                itext = inp.read_text(errors="replace")
+                nks = kpoints_in_input(itext)
+                calc = str(qein.get(qein.parse_input(itext), "control", "calculation", "scf")).strip("'\"").lower()
+                if calc in ("nscf", "bands"):
+                    min_pp = 1          # no charge-density work: pools of a single process are fastest
+            else:
+                nks = kpoints_from_pw_output(cwd)
+            npool = choose_pools(np_, nks, min_pp)
+        rc = self._run(job, program, inp, out, np_, use_mpi, cwd, gipaw, npool)
+        if npool > 1 and not job.cancelled:
+            text = out.read_text(errors="replace") if out.exists() else ""
+            # a crash (no "JOB DONE"), not a physics stop such as unconverged SCF, which also prints JOB DONE
+            if rc != 0 and "JOB DONE" not in text:
+                job.log(f"{program} with {npool} k-point pools failed (exit code {rc}); repeating without pools.")
+                if out.exists():
+                    shutil.copy(out, out.with_name(out.stem + "_pools_failed.txt"))
+                rc = self._run(job, program, inp, out, np_, use_mpi, cwd, gipaw, 1)
+        return rc
+
+    def _run(self, job: Job, program: str, inp: Path, out: Path, np_: int, use_mpi: bool,
+             cwd: Path, gipaw: bool, npool: int) -> int:
         env = {**os.environ, "OMP_NUM_THREADS": "1",
                "PATH": f"{QE_BIN}:{os.environ.get('PATH', '')}"}
         if gipaw:
@@ -217,6 +316,8 @@ class Manager:
                 env_m["OMPI_MCA_smsc"] = "^cma"
                 env_m["OMPI_MCA_btl_vader_single_copy_mechanism"] = "none"
             cmd = launcher + [str(nmr.GIPAW_BIN / program) if gipaw else exe(program)]
+            if npool > 1 and launcher:
+                cmd += ["-nk", str(npool)]
             stdin = subprocess.DEVNULL
             if program in ("pw.x", "gipaw.x"):
                 cmd += ["-in", inp.name]
@@ -584,18 +685,23 @@ def run_hp(mgr: "Manager", job: Job, scf_in: Path, prefix: str, opts: dict, np_:
     scratch.mkdir(parents=True, exist_ok=True)
     outdir = str(scratch) + "/"
 
-    def hp_scf():
+    u_input = {k: float(v.replace("d", "e").replace("D", "e")) for k, v in old.items()}
+    ncycles = max(1, min(5, int(opts.get("hp_cycles") or 1)))
+    tol = float(opts.get("hp_tol") or 0.1)            # eV: self-consistent U converged when no U moves more
+
+    def write_scf(u: dict[str, float]):
         # Start from the input's U, not U ~ 0: plain GGA often makes Mott/charge-transfer insulators such as NiO
         # (nearly) metallic, and hp.x then converges very badly (NiO from U ~ 0 did not converge in 4 hours).
-        # One hp.x step from a reasonable U is the usual first step of the self-consistent U cycle.
-        u0 = "\n".join(f"U {k} {v if float(v.replace('d', 'e').replace('D', 'e')) > 1e-6 else '1.0d-8'}"
-                       for k, v in old.items()) + "\n"
-        t = qein.replace_card(text, "HUBBARD", f"HUBBARD ({proj})\n" + u0)
+        uc = "\n".join(f"U {k} {v:.4f}" if v > 1e-6 else f"U {k} 1.0d-8" for k, v in u.items()) + "\n"
+        t = qein.replace_card(text, "HUBBARD", f"HUBBARD ({proj})\n" + uc)
         t = qein.set_param(t, "control", "outdir", outdir)
         t = qein.set_param(t, "control", "pseudo_dir", "../pseudos/")
         t = qein.set_param(t, "control", "calculation", "scf")
         t = qein.set_param(t, "electrons", "conv_thr", 1e-10)
         (d / "scf.in").write_text(t)
+
+    def hp_scf():
+        write_scf(u_input)
         rc = mgr.run(job, "pw.x", d / "scf.in", d / "scf.out", np_, cwd=d)
         _check(job, "hp_scf", d / "scf.out", rc)
     _timed(job, "hp_scf", hp_scf)
@@ -605,7 +711,46 @@ def run_hp(mgr: "Manager", job: Job, scf_in: Path, prefix: str, opts: dict, np_:
         (d / "hp.in").write_text(f"&INPUTHP\n  prefix = '{prefix}'\n  outdir = '{outdir}'\n"
                                  f"  nq1 = {q[0]}, nq2 = {q[1]}, nq3 = {q[2]}\n  conv_thr_chi = 1.0d-5\n"
                                  f"  alpha_mix(1) = 0.1\n  niter_max = 200\n  iverbosity = 2\n/\n")
-        job.log(f"hp.x q-grid {q[0]}x{q[1]}x{q[2]}")
+        job.log(f"hp.x q-grid {q[0]}x{q[1]}x{q[2]}" + (f"; up to {ncycles} cycles until U changes by less than "
+                                                        f"{tol:g} eV" if ncycles > 1 else ""))
+        u_cur, history, converged = dict(u_input), [], False
+        for cycle in range(1, ncycles + 1):
+            if cycle > 1:
+                # keep the previous cycle's files, then a new DFT+U ground state with the U just computed
+                for f in list(d.glob("*.out")) + list(d.glob("*Hubbard_parameters.dat")):
+                    if "_cycle" not in f.stem:
+                        f.rename(f.with_name(f"{f.stem}_cycle{cycle - 1}{f.suffix}"))
+                shutil.rmtree(scratch, ignore_errors=True)
+                scratch.mkdir(parents=True, exist_ok=True)
+                write_scf(u_cur)
+                job.log(f"Hubbard U cycle {cycle}: SCF with " + ", ".join(f"{k} {v:.2f}" for k, v in u_cur.items()) + " eV")
+                rc = mgr.run(job, "pw.x", d / "scf.in", d / "scf.out", np_, cwd=d)
+                _check(job, "hp", d / "scf.out", rc)
+            computed = hp_once()
+            change = max(abs(computed.get(k, v) - v) for k, v in u_cur.items())
+            history.append({"cycle": cycle, "U_in": dict(u_cur), "U_out": computed, "max_change_eV": change})
+            u_cur = {k: computed.get(k, v) for k, v in u_cur.items()}
+            if ncycles > 1:
+                job.log(f"Hubbard U cycle {cycle}: " + ", ".join(f"{k} {v:.3f}" for k, v in computed.items())
+                        + f" eV (largest change {change:.3f} eV)")
+            if change < tol:
+                converged = True
+                break
+        card = f"HUBBARD ({proj})\n" + "\n".join(f"U {k} {v:.4f}" for k, v in u_cur.items()) + "\n"
+        scf_in.write_text(qein.replace_card(scf_in.read_text(), "HUBBARD", card))
+        summary = [{"manifold": k, "U_input_eV": u_input[k], "U_hp_eV": u_cur[k]} for k in u_input]
+        (d / "hubbard.json").write_text(json.dumps({"qgrid": q, "values": summary, "cycles": history,
+                                                    "max_cycles": ncycles, "tol_eV": tol,
+                                                    "converged": converged if ncycles > 1 else None}, indent=1))
+        results["hubbard_hp"] = summary
+        job.log("Hubbard U from hp.x: " + ", ".join(f"{s['manifold']} {s['U_hp_eV']:.2f} eV (was {s['U_input_eV']:g})"
+                                                   for s in summary) + "; scf.in updated."
+                + ("" if ncycles == 1 else f" Self-consistent after {len(history)} cycles." if converged
+                   else f" Not converged to {tol:g} eV after {ncycles} cycles; the last values are used."))
+        shutil.rmtree(scratch, ignore_errors=True)
+
+    def hp_once() -> dict[str, float]:
+        """One hp.x run on the current DFT+U ground state in d/ (scf.out); returns the computed U per manifold."""
         rc = mgr.run(job, "hp.x", d / "hp.in", d / "hp.out", np_, cwd=d)
         hpo = (d / "hp.out").read_text(errors="replace")
         parsed = qein.parse_input((d / "scf.in").read_text())
@@ -630,44 +775,79 @@ def run_hp(mgr: "Manager", job: Job, scf_in: Path, prefix: str, opts: dict, np_:
         _check(job, "hp", d / "hp.out", rc)
         par = d / f"{prefix}.Hubbard_parameters.dat"
         if not par.exists():
-            cand = list(d.glob("*Hubbard_parameters.dat")) + list(scratch.glob("*Hubbard_parameters.dat"))
+            cand = [f for f in list(d.glob("*Hubbard_parameters.dat")) + list(scratch.glob("*Hubbard_parameters.dat"))
+                    if "_cycle" not in f.name]
             par = cand[0] if cand else par
         ptxt = par.read_text(errors="replace") if par.exists() else ""
         computed = hp_u_values(ptxt)
         if not computed:
             raise RuntimeError("hp.x wrote no Hubbard U values in Hubbard_parameters.dat (see hubbard/hp.out).")
-        card = f"HUBBARD ({proj})\n" + "\n".join(
-            f"U {k} {computed.get(k, float(v.replace('d', 'e'))):.4f}" for k, v in old.items()) + "\n"
-        scf_in.write_text(qein.replace_card(scf_in.read_text(), "HUBBARD", card))
-        summary = [{"manifold": k, "U_input_eV": float(old[k].replace("d", "e")), "U_hp_eV": computed.get(k)} for k in old]
-        (d / "hubbard.json").write_text(json.dumps({"qgrid": q, "values": summary}, indent=1))
-        results["hubbard_hp"] = summary
-        job.log("Hubbard U from hp.x: " + ", ".join(f"{s['manifold']} {s['U_hp_eV']:.2f} eV (was {s['U_input_eV']:g})"
-                                                   for s in summary if s["U_hp_eV"] is not None) + "; scf.in updated.")
-        shutil.rmtree(scratch, ignore_errors=True)
+        return computed
     _timed(job, "hp", hp)
 
 
-def expand_wyckoff(mgr: "Manager", job: Job, text: str):
-    """Let pw.x expand crystal_sg Wyckoff letters (it has the tables): a throw-away run at a tiny cutoff, stopped
-    after one SCF iteration, whose output lists every atom. Returns ase.Atoms with info labels / space_group."""
-    from ase import Atoms
-    from . import fdraman
-    wd = job.scratch / "wyckoff"
-    wd.mkdir(parents=True, exist_ok=True)
+def _wyckoff_input(text: str, outdir: Path) -> str:
+    """Throw-away pw.x input that only expands crystal_sg Wyckoff letters: tiny cutoff, one SCF iteration."""
     t = qein.set_param(text, "control", "calculation", "scf")
-    t = qein.set_param(t, "control", "outdir", str(wd) + "/")
+    t = qein.set_param(t, "control", "outdir", str(outdir) + "/")
     t = qein.set_param(t, "control", "disk_io", "none")
     t = qein.set_param(t, "system", "ecutwfc", 10.0)
     t = qein.set_param(t, "system", "ecutrho", 40.0)
     t = qein.remove_param(t, "system", "nbnd")
     t = qein.set_param(t, "electrons", "electron_maxstep", 1)
-    t = qein.replace_card(t, "K_POINTS", "K_POINTS gamma\n")
-    (job.dir / "wyckoff.in").write_text(t)
+    return qein.replace_card(t, "K_POINTS", "K_POINTS gamma\n")
+
+
+def expand_wyckoff(mgr: "Manager", job: Job, text: str):
+    """Let pw.x expand crystal_sg Wyckoff letters (it has the tables): a throw-away run at a tiny cutoff, stopped
+    after one SCF iteration, whose output lists every atom. Returns ase.Atoms with info labels / space_group."""
+    wd = job.scratch / "wyckoff"
+    wd.mkdir(parents=True, exist_ok=True)
+    (job.dir / "wyckoff.in").write_text(_wyckoff_input(text, wd))
     mgr.run(job, "pw.x", job.dir / "wyckoff.in", job.dir / "wyckoff.out", 1, use_mpi=False)
     out = (job.dir / "wyckoff.out").read_text(errors="replace")
     if "site n." not in out:
         raise RuntimeError("pw.x could not expand the Wyckoff positions (see wyckoff.out).")
+    atoms = _atoms_from_wyckoff_out(out, text)
+    shutil.rmtree(wd, ignore_errors=True)
+    return atoms
+
+
+def wyckoff_preview(text: str, uploaded: dict[str, bytes]) -> tuple[str, str] | None:
+    """For the input preview: expand Wyckoff letters with a short serial pw.x run (a few seconds) in a temporary
+    folder. Returns (input with an explicit ibrav = 0 cell, note), or None if a pseudopotential is not available
+    locally yet (nothing is downloaded for a preview) or pw.x fails."""
+    import tempfile
+    names = [s["pseudo"] for s in qein.species_list(qein.parse_input(text))]
+    SCRATCH.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=SCRATCH, prefix="preview_") as tmp:
+        tmp = Path(tmp)
+        for n in set(names):
+            if n in uploaded:
+                (tmp / pseudos.safe_name(n)).write_bytes(uploaded[n])
+            else:
+                f = pseudos.find(n)
+                if not f:
+                    return None
+                shutil.copy(f, tmp / n)
+        t = qein.set_param(_wyckoff_input(text, tmp / "out"), "control", "pseudo_dir", str(tmp) + "/")
+        (tmp / "wyckoff.in").write_text(t)
+        try:
+            r = subprocess.run([exe("pw.x"), "-in", "wyckoff.in"], cwd=tmp, capture_output=True, text=True,
+                               timeout=120, env={**os.environ, "OMP_NUM_THREADS": "1"}, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if "site n." not in r.stdout:
+            return None
+        atoms = _atoms_from_wyckoff_out(r.stdout, text)
+    t2, note = qein.explicit_structure(text, atoms)
+    return t2, "Wyckoff positions expanded by pw.x for this preview: " + note.split(": ", 1)[1].replace(
+        " in the conventional cell", "").split(", written as")[0] + "."
+
+
+def _atoms_from_wyckoff_out(out: str, text: str):
+    from ase import Atoms
+    from . import fdraman
     fr = fdraman.qe_frame(out)
     labels = fr["labels"]
     # element of each species from its pseudopotential file name ("Ni.pbe-..." -> Ni), else from the label
@@ -683,7 +863,6 @@ def expand_wyckoff(mgr: "Manager", job: Job, text: str):
     atoms = Atoms(sym, positions=fr["tau"] * fdraman.BOHR_A, cell=fr["cell"] * fdraman.BOHR_A, pbc=True)
     atoms.info["labels"] = labels
     atoms.info["space_group"] = qein.get(qein.parse_input(text), "system", "space_group")
-    shutil.rmtree(wd, ignore_errors=True)
     return atoms
 
 
@@ -1891,7 +2070,11 @@ def analyse_job(job: Job) -> dict:
         checks.append({"level": "info", "msg": "Hubbard U computed with hp.x (linear response, q-grid "
                        + "×".join(map(str, hj["qgrid"])) + "): " + ", ".join(
                            f"{v['manifold']} {v['U_hp_eV']:.2f} eV (input {v['U_input_eV']:g})" for v in hj["values"]
-                           if v.get("U_hp_eV") is not None) + ". All results use these values."})
+                           if v.get("U_hp_eV") is not None) + ". All results use these values."
+                       + ("" if hj.get("converged") is None else
+                          f" Self-consistent U: converged to {hj['tol_eV']:g} eV in {len(hj['cycles'])} cycles."
+                          if hj["converged"] else
+                          f" Self-consistent U not converged to {hj['tol_eV']:g} eV after {hj['max_cycles']} cycles.")})
     if (d / "relax.json").exists():
         rx = json.loads((d / "relax.json").read_text())
         res["relax"] = rx

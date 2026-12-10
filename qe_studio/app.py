@@ -142,6 +142,21 @@ def inspect():
     text, name, pp = _read_upload()
     res = qein.inspect(text)
     res["name"] = name
+    if "structure" not in res and not res.get("errors") and qein.has_wyckoff(qein.normalize_text(text)[0]):
+        # Wyckoff letters: let pw.x expand them (seconds) so the structure and k-path can be previewed
+        try:
+            wp = jobs.wyckoff_preview(qein.normalize_text(text)[0], pp)
+        except Exception:
+            wp = None
+        if wp:
+            r2 = qein.inspect(wp[0])
+            for k in ("structure", "kpath", "nscf_grid"):
+                if k in r2:
+                    res[k] = r2[k]
+            if "spacing" in r2.get("kpoints", {}):
+                res["kpoints"]["spacing"] = r2["kpoints"]["spacing"]
+            res["warnings"] = [w for w in res["warnings"] if not w.startswith("Wyckoff-letter positions")]
+            res["notes"].append(wp[1])
     if "namelists" in res:
         try:
             jobs.check_limits(qein.normalize_text(text)[0], qein.parse_input(qein.normalize_text(text)[0]), {})
@@ -184,6 +199,7 @@ def convert_cif():
                            occupations=request.form.get("occupations", "smearing"),
                            kspacing=float(request.form.get("kspacing") or 0.25),
                            spin=request.form.get("spin", "auto"),
+                           mag_axis=request.form.get("mag_axis", "z"),
                            hubbard=request.form.get("hubbard", "auto"))
     except ValueError as e:
         return jsonify({"error": str(e)}), 400

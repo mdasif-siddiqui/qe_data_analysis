@@ -83,7 +83,13 @@ In short: **double-click → work in the browser → close the window.**
 
 ### What happens automatically
 
-- **MPI processes:** set to the PC's physical core count.
+- **MPI processes:** set to the PC's physical core count, so a PC with more cores is used fully without settings.
+- **k-point parallelisation:** pw.x, ph.x and hp.x get `-nk` (k-point pools), which split the k-points between
+  groups of processes. In an SCF (and in ph.x and hp.x) each pool repeats the charge-density work, so pools are used
+  there with at least 4 processes each: none on 4 cores, 2 on 8 cores, 4 on 16. NSCF and band runs have no density
+  work and get one pool per process. Measured for NiO on 4 cores: SCF with 4 pools 25% slower, NSCF 9% faster,
+  results identical. Pools need more memory per process; if a run with pools crashes (for example, out of memory),
+  it is repeated once without them. To override it, set `QE_STUDIO_NPOOL` (1 = off, N = fixed number of pools).
 - **Pseudopotentials:** downloaded from the QE library on first use and cached in `qe_studio/pseudo_library/`.
 - **Runs:** saved in `qe_studio/runs/`. Neither runs nor pseudopotentials are in the repository; to move old results
   to another PC, copy the `qe_studio\runs\` folder.
@@ -426,6 +432,10 @@ NiO was then run again with U = 5.62 eV (SCF and DOS, 30 minutes):
   because NiO has a gap. The app now repeats the SCF with fixed occupations and `tot_magnetization = 0`, as QE's HP
   example 02 does, and reruns hp.x. QE 7.6 writes the result as a table rather than a `HUBBARD` card, so the app
   could not read it at first. The table is now read.
+- **Self-consistent U:** with **cycles: until self-consistent**, the SCF and hp.x are repeated with each new U.
+  A quick check on NiO at low settings (40 Ry, 3×3×3 k-points, 1×1×1 q-grid; 9 minutes) gave 6.2 → 5.10 → 5.25
+  → 5.23 eV, converged to 0.1 eV in 3 cycles. Each cycle's outputs are kept in `hubbard/` (`*_cycle1.out`, …).
+  These low settings only test the procedure; their U is not converged.
 
 ## Test: LO–TO splitting of GaAs phonons
 
@@ -610,6 +620,23 @@ relax**, **Phonons** (q-grid 4×4×3) and **IR & Raman**: 35 minutes on 4 cores,
   symmetry operation is not orthogonal". The exact cell from `scf.in` is now used. The displacement runs also had
   the wrong working folder.
 
+## Test: thermal expansion of silicon (quasi-harmonic)
+
+The built-in silicon example (LDA, 50 Ry, 8×8×8 k-points) was run with **relax first: vc-relax**, **Phonons**
+(4×4×4 q-grid) and **+ thermal expansion**: phonons at 5 volumes (±1%, ±2% in lattice constant), 1 hour in total
+on 4 cores (13 minutes for the main phonon run, 48 minutes for the four other volumes).
+
+| | QE Studio (LDA) | Measured |
+|---|---|---|
+| Linear expansion α at 300 K | 2.63 ×10⁻⁶ /K | 2.6 ×10⁻⁶ /K |
+| Negative expansion | below 140 K, minimum −0.67 ×10⁻⁶ /K at 80 K | below ≈ 120 K, minimum ≈ −0.5 ×10⁻⁶ /K near 80 K |
+| α at 1000 K | 4.5 ×10⁻⁶ /K | ≈ 4.4 ×10⁻⁶ /K |
+| Bulk modulus (static / 300 K) | 94.4 / 91.3 GPa | ≈ 98 GPa |
+
+Silicon is a demanding test: its negative expansion at low temperature comes from transverse acoustic modes whose
+frequencies fall when the crystal is compressed (negative Grüneisen parameters), and the quasi-harmonic method gets
+it right.
+
 ## Test: bcc iron with spin-orbit coupling and magnetism
 
 Fe (bcc, from a CIF) converted with **PBE + spin-orbit** and spin *auto* gives a non-collinear magnetic input
@@ -617,6 +644,10 @@ Fe (bcc, from a CIF) converted with **PBE + spin-orbit** and spin *auto* gives a
 2.19 μB per atom (measured 2.22 μB, spin plus orbital), 2.27 μB inside the Fe sphere, along z; labelled
 ferromagnetic. The non-collinear per-site output ("atom number … magnetization : mx my mz") is now read, so the
 Magnetisation tile shows the site moment as for collinear runs.
+
+Converted again with **Moment axis: x** (13×13×13 k-points at the default k-spacing), the site moment is read as
+(2.39, 0, 0) μB. The same input along z gives (0, 0, 2.39) μB and the same total energy to 10⁻⁸ Ry: the magnetic
+anisotropy of iron (about 1 μeV per atom) is far below what this k-grid and `conv_thr` resolve.
 
 ## Limitations
 
@@ -626,8 +657,8 @@ What is left is either outside what these QE programs calculate or simply not te
   examples. α-quartz and LiF/NaF (NMR), wurtzite AlN (IR & Raman, convergence tests), diamond (UV-Vis, phonons),
   aluminium (UV-Vis of a metal), bcc iron (ferromagnet), NiO (antiferromagnet, DFT+U) and GaAs (spin-orbit) were run
   end to end from CIFs, and GaAs phonons (LO–TO) and the CH₄ molecule (IR & Raman) from input files (see above).
-  Wurtzite BeO (phonons, thermodynamics, finite-difference Raman) and bcc Fe with spin-orbit coupling were added
-  later. Space-group inputs, 2D k-paths and
+  Wurtzite BeO (phonons, thermodynamics, finite-difference Raman), bcc Fe with spin-orbit coupling (moments along z
+  and x), NiO Hubbard U from hp.x (single and self-consistent) and silicon thermal expansion were added later. Space-group inputs, 2D k-paths and
   symmetry restoration after a relaxation were checked on Si, corundum, graphene and AlN. Other materials should work
   but are not yet tested; check the first results critically.
 - **Large systems:** on a 4-core laptop, more than about 20–30 atoms or high cutoffs take from many minutes to hours
@@ -639,21 +670,23 @@ What is left is either outside what these QE programs calculate or simply not te
 - **Metals need dense k-grids.** The aluminium example's 12×12×12 grid is deliberately not converged: the app warns
   that E_F moves by +130 meV on the denser NSCF grid and that the convergence tests did not converge.
 - **DFT+U:** the converter's default U values are common literature values. **compute Hubbard U (hp.x)** replaces
-  them with linear-response values (NiO: 5.62 eV instead of 6.2), but it is slow (2–3 hours for NiO on 4 cores), does one hp.x step from the input U
-  rather than iterating U to self-consistency, works only for collinear runs, and does not compute the inter-site V.
-  Starting hp.x from U ≈ 0 did not converge for NiO (GGA makes it nearly metallic), which is why the input U is used.
-- **Spin-orbit with magnetism:** tested on bcc Fe only (moments along z). The magnetisation direction is a choice
-  of the input (magnetic anisotropy energies need separate runs per direction), and non-collinear magnetic runs
-  need smearing.
-- **Space-group inputs with Wyckoff letters** need a run of pw.x to expand them, so they cannot be previewed in the
-  structure viewer before the job starts.
+  them with linear-response values (NiO: 5.62 eV instead of 6.2), but it is slow (2–3 hours per cycle for NiO on
+  4 cores). By default it does one hp.x step from the input U; **cycles: until self-consistent** repeats SCF + hp.x
+  until U changes by less than 0.1 eV. Collinear runs only, and the inter-site V is not computed. Starting hp.x
+  from U ≈ 0 did not converge for NiO (GGA makes it nearly metallic), which is why the input U is the start.
+- **Spin-orbit with magnetism:** tested on bcc Fe (moments along z and x). The direction is chosen in the CIF
+  converter (**Moment axis**: z, x, y or [111]); the easy axis follows from comparing total energies of separate
+  runs, which needs dense k-grids and tight convergence (the anisotropy of Fe is a few μeV). Non-collinear magnetic
+  runs need smearing.
+- **Space-group inputs with Wyckoff letters** are expanded for the preview by a 2-second pw.x run. This needs the
+  pseudopotentials locally (uploaded or already in the library); otherwise the structure appears on the run page.
 - **Relaxation:** a relaxation that does not converge within 100 steps is reported, and its last structure is used.
   Symmetry is restored only when the distortion is below about 10⁻³ Å, and not when atoms have fixed-position flags.
 - **Phonons:**
   - **Physics not included:** no anharmonic effects or phonon lifetimes (these need third-order force constants,
     outside ph.x). Thermal expansion is available in the quasi-harmonic approximation (tick **+ thermal
     expansion**), with an isotropic cell scaling, so the different expansion along a and c of non-cubic crystals is
-    not resolved. It has been checked on a model Einstein solid, not yet on a real material run.
+    not resolved. Tested on silicon (see above), including its negative expansion below 140 K.
   - **LO–TO** splitting is included for insulators only; metals have none, as expected physically.
   - **Inputs:** phonons need a relaxed structure (zero forces) and tight convergence; the app runs its own SCF with
     `conv_thr` ≤ 1e-12. Choose **relax first: vc-relax** (or give an input that is already relaxed with the same

@@ -49,6 +49,10 @@
             <option value="afm">antiferromagnetic (by site label: Ni1 up, Ni2 down)</option>
             <option value="on">spin-polarised (nspin = 2)</option>
             <option value="off">non-magnetic</option></select></label>
+          <label title="Starting direction of the magnetic moments with spin-orbit coupling (Cartesian axes of the cell; z is the c axis of hexagonal and tetragonal cells). Run once per direction to compare energies (magnetic anisotropy).">Moment axis (SOC)
+            <select id="cif-axis">
+            <option value="z">z</option><option value="x">x</option><option value="y">y</option>
+            <option value="111">[111]</option></select></label>
           <label title="auto: Materials Project U for V, Cr, Mn, Fe, Co, Ni, Mo, W in oxides and fluorides. Or type values, e.g. Ni=6.2, Fe=5.3 (eV)">Hubbard U
             <input id="cif-hub" list="cif-hub-list" value="auto" style="width:110px"></label>
           <datalist id="cif-hub-list"><option value="auto"><option value="off"><option value="Ni=6.2"></datalist>
@@ -90,8 +94,11 @@
         <div class="muted small" id="relax-hint">Everything after it (bands, DOS, phonons, IR/Raman, UV-Vis, NMR) then uses the
           relaxed structure. Recommended for phonons and IR &amp; Raman.</div>
         <label class="chk"><input type="checkbox" id="o-hp"> compute Hubbard U (hp.x)</label>
+        <label title="1: one hp.x step from the input U. More: repeat SCF + hp.x with the new U until no U changes by more than 0.1 eV (self-consistent U).">cycles
+          <select id="o-hpcyc"><option value="1">1</option><option value="3">until self-consistent (max 3)</option>
+          <option value="5">until self-consistent (max 5)</option></select></label>
         <div class="muted small">For inputs with a HUBBARD card: U from linear response replaces the given values before
-          anything else runs. Collinear only; slow (comparable to a phonon run).</div>
+          anything else runs. Collinear only; slow (comparable to a phonon run, per cycle).</div>
       </div>
       <div class="opt">
         <label class="chk"><input type="checkbox" id="o-bands" checked> Band structure</label>

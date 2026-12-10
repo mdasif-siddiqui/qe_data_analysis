@@ -226,7 +226,7 @@ def parse_hubbard(spec: str) -> dict[str, float]:
 
 def cif_to_scf(cif_text: str, functional: str = "pbe", primitive: bool = True, occupations: str = "smearing",
                kspacing: float = 0.25, prefix: str | None = None, download: bool = True, spin: str = "auto",
-               hubbard: str = "auto") -> dict:
+               hubbard: str = "auto", mag_axis: str = "z") -> dict:
     """Returns {"text": scf input, "info": {...}, "warnings": [...]}.
 
     hubbard: "auto" (Materials Project U for V, Cr, Mn, Fe, Co, Ni, Mo, W in oxides and fluorides), "off",
@@ -355,21 +355,29 @@ def cif_to_scf(cif_text: str, functional: str = "pbe", primitive: bool = True, o
     mag = [el for el in elements if el in MAGNETIC]
     polarised = spin in ("on", "afm") or (spin == "auto" and bool(mag))
     if functional == "pbe-so":
-        # spin-orbit: two-component spinors. A magnetic material gets non-collinear starting moments along z
-        # (angle1 = 0, or 180 for the down sublattice of an antiferromagnet); QE keeps the direction free.
+        # spin-orbit: two-component spinors. A magnetic material gets non-collinear starting moments along the
+        # chosen Cartesian axis: angle1 = polar angle from z, angle2 = azimuth from x (QE's convention); the down
+        # sublattice of an antiferromagnet points the opposite way. QE keeps the direction free during the SCF.
         lines += ["  noncolin = .true.", "  lspinorb = .true."]
+        axes = {"z": (0.0, 0.0), "x": (90.0, 0.0), "y": (90.0, 90.0), "111": (54.7356, 45.0)}
+        if mag_axis not in axes:
+            raise ValueError(f"Unknown moment axis '{mag_axis}' (use z, x, y or 111).")
+        th, ph = axes[mag_axis]
+        axis_name = "[111]" if mag_axis == "111" else mag_axis
         if polarised:
             for i, sp in enumerate(species_list, 1):
                 el = sp_el[sp]
                 if sp in afm_sign or el in MAGNETIC or spin == "on":
+                    down = afm_sign.get(sp, 1) < 0
                     lines.append(f"  starting_magnetization({i}) = {0.5 if el in MAGNETIC or sp in afm_sign else 0.1}")
-                    lines.append(f"  angle1({i}) = {180 if afm_sign.get(sp, 1) < 0 else 0}")
-                    lines.append(f"  angle2({i}) = 0")
-            info["spin"] = ("spin-orbit coupling, magnetic (non-collinear start along z" +
+                    lines.append(f"  angle1({i}) = {180 - th if down else th:g}")
+                    lines.append(f"  angle2({i}) = {(ph + 180) % 360 if down else ph:g}")
+            info["spin"] = (f"spin-orbit coupling, magnetic (non-collinear start along {axis_name}" +
                             (", antiferromagnetic: " + ", ".join(f"{s} {'↑' if v > 0 else '↓'}" for s, v in afm_sign.items())
                              if afm_sign else ", ferromagnetic") + ")")
-            warnings.append("Magnetic spin-orbit input: moments start along z (angle1/angle2). The magnetisation direction "
-                            "matters with SOC (magnetic anisotropy); change angle1/angle2 to start along another axis.")
+            warnings.append(f"Magnetic spin-orbit input: moments start along {axis_name} (angle1/angle2). The direction "
+                            "matters with SOC: convert again with another moment axis and compare total energies to "
+                            "find the easy axis (magnetic anisotropy; needs a dense k-grid and tight conv_thr).")
             if occupations != "smearing":
                 warnings.append("Magnetic spin-orbit runs normally need smearing; fixed occupations may not converge.")
         else:
