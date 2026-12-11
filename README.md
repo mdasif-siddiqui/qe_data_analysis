@@ -217,6 +217,9 @@ QE Studio works with any pw.x `scf.in`, not just the silicon example:
     1.5×10⁻⁸ Å, box 19.0 × 12.4 × 11.8 Å. The relaxation (46 BFGS steps, 3 h 45 min on 4 cores) gave Te–Te 2.78 Å,
     C–Te 2.18 Å, Te–Te–Te 92°. A relaxation keeps the symmetry of its start, so a molecule built perfectly planar stays
     planar; a molecule taken from a real CIF starts from its measured (twisted) shape.
+    For any molecule in a box (vacuum along all three axes) the band structure is skipped and the NSCF for the DOS
+    runs at Γ only with empty levels for the LUMO; dos.x and projwfc.x broaden the levels by a 0.1 eV Gaussian. (A
+    k-grid there only repeats the same levels: for CH₃–Te₃–CH₃ the 10×12×10 grid needed 8.6 GB, Γ takes 45 s.)
 - **Magnetic order:** after the SCF the moment on each site is read, and the run is labelled non-magnetic,
   ferromagnetic, antiferromagnetic or ferrimagnetic (shown in the Magnetisation tile with the per-site moments).
 - **IR & Raman spectra** (tick **IR & Raman**): `ph.x` at Γ with the dielectric tensor and Born effective charges

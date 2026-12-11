@@ -1131,18 +1131,27 @@ def run_pipeline(mgr: Manager, job: Job):
     # ---- NSCF + DOS + PDOS
     if any(s["name"] == "nscf" for s in st["steps"]):
         def nscf():
-            grid = opts.get("nscf_grid")
-            if not grid:
-                atoms = qein.read_structure(base_calc_text)
-                kinfo = qein.kpoints_info(p_final)
-                grid = [min(2 * g, 24) for g in kinfo["grid"]] if kinfo.get("grid") else qein.kgrid_for_density(atoms, 12)
-            grid = [int(x) for x in grid]
             t = qein.set_param(base_calc_text, "control", "calculation", "nscf")
             t = qein.set_param(t, "control", "verbosity", "high")
             t = qein.set_param(t, "system", "nbnd", int(opts.get("nbnd_bands") or nbnd_extra))
-            if occ != "smearing":
-                t = qein.set_param(t, "system", "occupations", "tetrahedra_opt")
-            t = qein.replace_card(t, "K_POINTS", "K_POINTS automatic\n  {} {} {} 0 0 0\n".format(*grid))
+            if molecule:
+                # A molecule has discrete levels: a k-grid only repeats them (and multiplies time and memory by the
+                # number of k-points), and tetrahedra need a grid. Gamma only; dos.x / projwfc.x broaden the levels.
+                grid = "Γ only"
+                t = qein.replace_card(t, "K_POINTS", "K_POINTS gamma\n")
+                job.log("Molecule in a box: NSCF at Γ only (empty levels added for the LUMO); the DOS is the "
+                        "molecular levels broadened by a Gaussian.")
+            else:
+                grid = opts.get("nscf_grid")
+                if not grid:
+                    atoms = qein.read_structure(base_calc_text)
+                    kinfo = qein.kpoints_info(p_final)
+                    grid = ([min(2 * g, 24) for g in kinfo["grid"]] if kinfo.get("grid")
+                            else qein.kgrid_for_density(atoms, 12))
+                grid = [int(x) for x in grid]
+                if occ != "smearing":
+                    t = qein.set_param(t, "system", "occupations", "tetrahedra_opt")
+                t = qein.replace_card(t, "K_POINTS", "K_POINTS automatic\n  {} {} {} 0 0 0\n".format(*grid))
             (d / "nscf.in").write_text(t)
             rc = mgr.run(job, "pw.x", d / "nscf.in", d / "nscf.out", np_)
             if _diag_failed(d / "nscf.out"):
@@ -1160,14 +1169,19 @@ def run_pipeline(mgr: Manager, job: Job):
             for s in ("dos", "pdos"):
                 job.step(s, status="skipped")
         if ok_nscf:
+            # Gaussian broadening (Ry) of the discrete molecular levels, ~0.1 eV; crystals use the NSCF's own method.
+            broad = "  degauss = 0.0074\n" if molecule and occ != "smearing" else ""
+
             def dos():
                 (d / "dos.in").write_text(
-                    f"&DOS\n  prefix = '{prefix}'\n  outdir = '{outdir}'\n  fildos = '{prefix}.dos'\n  DeltaE = 0.01\n/\n")
+                    f"&DOS\n  prefix = '{prefix}'\n  outdir = '{outdir}'\n  fildos = '{prefix}.dos'\n  DeltaE = 0.01\n"
+                    f"{broad}/\n")
                 rc = mgr.run(job, "dos.x", d / "dos.in", d / "dos.out", np_)
                 _check(job, "dos", d / "dos.out", rc, required=False)
             def pdos():
                 (d / "projwfc.in").write_text(
-                    f"&PROJWFC\n  prefix = '{prefix}'\n  outdir = '{outdir}'\n  filpdos = '{prefix}'\n  DeltaE = 0.01\n/\n")
+                    f"&PROJWFC\n  prefix = '{prefix}'\n  outdir = '{outdir}'\n  filpdos = '{prefix}'\n  DeltaE = 0.01\n"
+                    f"{broad}/\n")
                 rc = mgr.run(job, "projwfc.x", d / "projwfc.in", d / "projwfc.out", np_)
                 txt = (d / "projwfc.out").read_text(errors="replace") if (d / "projwfc.out").exists() else ""
                 if np_ > 1 and "JOB DONE" not in txt:

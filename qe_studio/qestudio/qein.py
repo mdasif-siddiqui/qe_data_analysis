@@ -735,6 +735,9 @@ def inspect(text: str) -> dict:
             res["nscf_grid"] = [min(2 * g, 24) for g in kp["grid"]]
         else:
             res["nscf_grid"] = kgrid_for_density(atoms, 12)
+        if len(vacuum_axes(atoms)) == 3:      # molecule in a box: NSCF/DOS at Gamma only, no band structure
+            res["molecule"] = True
+            res["nscf_grid"] = "Γ only (molecule)"
     except Exception as e:
         if has_wyckoff(parsed):     # pw.x expands Wyckoff letters when the job starts; no preview before that
             res["warnings"].append("Wyckoff-letter positions: pw.x expands them when the job starts, so the structure "

@@ -397,7 +397,8 @@ async function runInspect() {
     $("#o-kpath").placeholder = r.kpath.path;
     $("#kpath-hint").textContent = `${r.kpath.lattice}; points: ${r.kpath.points.join(" ")}`;
   }
-  if (r.nscf_grid) $("#o-nscf").placeholder = r.nscf_grid.join(" ");
+  if (r.nscf_grid) $("#o-nscf").placeholder = Array.isArray(r.nscf_grid) ? r.nscf_grid.join(" ") : r.nscf_grid;
+  if (r.molecule) $("#kpath-hint").textContent = "molecule in a box: band structure is skipped";
   plotStructure($("#struct3d"), s);
   $("#run").disabled = !!r.errors?.length;
 }
