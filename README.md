@@ -94,7 +94,9 @@ In short: **double-click → work in the browser → close the window.**
   A file name the library does not have (for example `Te.pbe-dn-kjpaw_psl.1.0.0.UPF`: PSlibrary 1.0.0 has tellurium
   only as `Te.pbe-n-kjpaw_psl.1.0.0.UPF`) is replaced by the nearest existing file of the same element, functional
   and type (PAW or ultrasoft). The input preview warns about this before the run, and the run page says which file
-  was used. Upload your own file to avoid the replacement.
+  was used. Upload your own file to avoid the replacement. Hand-written names such as `Te_PBE.UPF` or `C.pbe.UPF`
+  get the PSlibrary 1.0.0 file of that element and functional (PAW unless the name says ultrasoft; norm-conserving
+  names such as ONCV or SG15 are not replaced, as a PAW file would need other cutoffs).
 - **Runs:** saved in `qe_studio/runs/`. Neither runs nor pseudopotentials are in the repository; to move old results
   to another PC, copy the `qe_studio\runs\` folder.
 

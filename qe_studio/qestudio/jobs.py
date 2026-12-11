@@ -1015,7 +1015,7 @@ def run_pipeline(mgr: Manager, job: Job):
             scf_in.write_text(t)
             names = [repl.get(n, n) for n in names]
             results["pseudo_note"] = ("Pseudopotential not in the QE library, replaced by the nearest existing "
-                                      "file of the same element, functional and type: "
+                                      "PSlibrary file of the same element and functional: "
                                       + ", ".join(f"{a} → {b}" for a, b in repl.items()) + ".")
             job.update(pseudo_note=results["pseudo_note"])
         shutil.rmtree(job.scratch, ignore_errors=True)  # never reuse a save dir from another run/version

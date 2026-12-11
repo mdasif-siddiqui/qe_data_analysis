@@ -184,8 +184,13 @@ def inspect():
                 if alt:
                     src = f"not in the QE library; {alt} will be used instead"
                     res.setdefault("warnings", []).append(
-                        f"{n} does not exist in the QE pseudopotential library. The nearest existing file of the same "
-                        f"element, functional and type, {alt}, will be used. Upload your own file to avoid this.")
+                        f"{n} does not exist in the QE pseudopotential library. "
+                        + (f"The nearest existing file of the same element, functional and type, {alt}, will be used."
+                           if pseudos.PSL_RE.match(n) else
+                           f"The name does not say which file it is, so the PSlibrary file {alt} (same element "
+                           f"and functional; PAW unless the name says ultrasoft) will be used. Check that your "
+                           f"cutoffs suit it.")
+                        + " Upload your own file to avoid this.")
                 else:
                     src = "not in the QE library"
                     res.setdefault("errors", []).append(

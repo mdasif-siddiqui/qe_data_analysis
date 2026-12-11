@@ -100,7 +100,7 @@ def alternatives(name: str) -> list[str]:
     matches the other elements of an input), then the same tag in older versions, then anything else."""
     m = PSL_RE.match(name)
     if not m:
-        return []
+        return generic_alternatives(name)
     el, rel, func, tag, kind, ver = m.groups()
     rel, tag = rel or "", tag or ""
 
@@ -110,6 +110,28 @@ def alternatives(name: str) -> list[str]:
     out += [mk(tag, v) for v in PSL_VERSIONS if v != ver]
     out += [mk(t, v) for v in PSL_VERSIONS for t in PSL_TAGS]
     return list(dict.fromkeys(n for n in out if n != name))
+
+
+GENERIC_RE = re.compile(r"^([A-Z][a-z]?)(?=[._\-]|\d|$)")
+FUNC_WORDS = [("pbesol", "pbesol"), ("pbe", "pbe"), ("blyp", "blyp"), ("pw91", "pw91"),
+              ("lda", "pz"), ("pz", "pz")]
+
+
+def generic_alternatives(name: str) -> list[str]:
+    """PSlibrary 1.0.0 files for a hand-written name such as Te_PBE.UPF or C.pbe.UPF: the element is read from the
+    start of the name, the functional from words in it (PBE when none) and the type from paw / us / rrkjus (PAW
+    when none, as PSlibrary PAW sets are complete and accurate). Norm-conserving names (nc, oncv, sg15) get none:
+    PSlibrary has few of them and a PAW file would change the cutoffs the input was written for."""
+    m = GENERIC_RE.match(name)
+    if not m:
+        return []
+    el, low = m.group(1), name.lower()
+    if any(w in low for w in ("oncv", "sg15", "nc", "hgh", "gth")):
+        return []
+    func = next((f for w, f in FUNC_WORDS if w in low), "pbe")
+    kind = "rrkjus" if ("rrkjus" in low or "us" in low.replace("pbesol", "")) and "paw" not in low else "kjpaw"
+    rel = "rel-" if "rel" in low else ""
+    return [f"{el}.{rel}{func}-{t + '-' if t else ''}{kind}_psl.{v}.UPF" for v in PSL_VERSIONS for t in PSL_TAGS]
 
 
 def find_replacement(name: str) -> str | None:
