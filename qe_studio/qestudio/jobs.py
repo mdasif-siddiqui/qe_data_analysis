@@ -1990,6 +1990,7 @@ def analyse_job(job: Job) -> dict:
                                                              no.get("fermi_ev", ref_scf), fixed, noncolin))
             summary["fermi_nscf_ev"] = no.get("fermi_ev")
             summary["homo_nscf_ev"] = no.get("homo_ev")
+            summary["lumo_nscf_ev"] = no.get("lumo_ev")
     # best overall gap: smallest over all k-sets
     # only sources that could decide metal/insulator (e.g. the SCF grid has no conduction band when nbnd = nocc)
     gaps = [summary.get(k) for k in ("gap_bands", "gap_nscf", "gap_scf_grid")
@@ -2013,7 +2014,10 @@ def analyse_job(job: Job) -> dict:
     else:
         ref = summary.get("vbm_ev") if summary.get("vbm_ev") is not None else (scf.get("homo_ev") or ref_scf)
     summary["energy_reference_ev"] = ref
-    summary["energy_reference_label"] = "E_F" if summary.get("is_metal") else "VBM"
+    # a molecule has levels, not bands: HOMO/LUMO instead of VBM/CBM
+    summary["molecule"] = is_molecule(scf_text)
+    summary["energy_reference_label"] = ("E_F" if summary.get("is_metal")
+                                         else "HOMO" if summary["molecule"] else "VBM")
 
     # DOS
     prefix = st.get("prefix", "pwscf")

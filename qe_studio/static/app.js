@@ -506,7 +506,9 @@ function renderResults(st) {
   const R = st.results, S = R.summary || {};
   $("#results").hidden = false;
   const gb = S.gap_bands || {};
-  const gapTile = S.is_metal ? tile("Band gap", "Metal", `E<sub>F</sub> = ${fmt(S.fermi_nscf_ev ?? S.fermi_ev, 3)} eV`)
+  const gapTile = S.molecule && !S.is_metal && S.gap_ev != null
+    ? tile("HOMO–LUMO gap", `${S.gap_ev.toFixed(3)} <small>eV</small>`, "molecule in a box (Kohn–Sham levels)")
+    : S.is_metal ? tile("Band gap", "Metal", `E<sub>F</sub> = ${fmt(S.fermi_nscf_ev ?? S.fermi_ev, 3)} eV`)
     : S.gap_ev !== undefined && S.gap_ev !== null ? tile("Band gap", `${S.gap_ev.toFixed(3)} <small>eV</small>`,
       `${S.gap_type || ""}${gb.vbm_where ? ` · VBM ${esc(gb.vbm_where)}, CBM ${esc(gb.cbm_where)}` : ""}${S.direct_gap_ev ? ` · direct gap ${S.direct_gap_ev.toFixed(3)} eV` : ""}`)
       : tile("Band gap", "–", "needs a band structure or DOS run");
@@ -514,8 +516,12 @@ function renderResults(st) {
   $("#tiles").innerHTML = [
     gapTile,
     tile("Total energy", `${fmt(S.energy_ry, 6)} <small>Ry</small>`, `${fmt(S.energy_ev, 4)} eV · ${fmt(S.energy_ev_atom, 4)} eV/atom`),
-    S.homo_ev !== null && S.homo_ev !== undefined
-      ? tile("HOMO / LUMO (SCF grid)", `${fmt(S.homo_ev, 3)} / ${fmt(S.lumo_ev, 3)} <small>eV</small>`, S.lumo_ev ? `HOMO–LUMO gap on SCF k-grid ${(S.lumo_ev - S.homo_ev).toFixed(3)} eV` : "")
+    S.homo_ev != null && S.lumo_ev == null && S.lumo_nscf_ev != null
+      // fixed occupations: the SCF has only occupied levels; the NSCF adds the empty ones
+      ? tile(S.molecule ? "HOMO / LUMO" : "HOMO / LUMO (NSCF grid)", `${fmt(S.homo_nscf_ev ?? S.homo_ev, 3)} / ${fmt(S.lumo_nscf_ev, 3)} <small>eV</small>`,
+          `LUMO from the NSCF run (the SCF has occupied levels only)`)
+    : S.homo_ev !== null && S.homo_ev !== undefined
+      ? tile(S.molecule ? "HOMO / LUMO" : "HOMO / LUMO (SCF grid)", `${fmt(S.homo_ev, 3)} / ${fmt(S.lumo_ev, 3)} <small>eV</small>`, S.lumo_ev ? `HOMO–LUMO gap on SCF k-grid ${(S.lumo_ev - S.homo_ev).toFixed(3)} eV` : "")
       : S.fermi_nscf_ev !== null && S.fermi_nscf_ev !== undefined
         ? tile("Fermi energy", `${fmt(S.fermi_nscf_ev, 3)} <small>eV</small>`, `dense NSCF grid (used in plots) · SCF grid ${fmt(S.fermi_ev, 3)} eV · ${esc(S.occupations)}`)
         : tile("Fermi energy", `${fmt(S.fermi_ev, 3)} <small>eV</small>`, esc(S.occupations)),
