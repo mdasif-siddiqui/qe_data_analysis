@@ -1522,6 +1522,13 @@ def run_spectra(mgr: Manager, job: Job, text: str, prefix: str, scf_res: dict, n
         t = qein.set_param(t, "control", "pseudo_dir", "../pseudos/")
         t = qein.set_param(t, "electrons", "conv_thr", 1e-12)
         t = _no_gamma_tricks(job, t, "sp_scf")
+        iso = str(qein.get(qein.parse_input(t), "system", "assume_isolated", "none")).lower()
+        if iso not in ("none", "2d"):
+            # ph.x has no linear-response version of the Martyna-Tuckerman / Makov-Payne / ESM corrections; the
+            # ground state must be the plain periodic one that ph.x also uses, or forces and response disagree.
+            t = qein.remove_param(t, "system", "assume_isolated")
+            job.log(f"sp_scf: assume_isolated = '{iso}' removed (ph.x has no response version of it). With "
+                    f"vacuum around the molecule the effect on frequencies is small.")
         (sd / "scf.in").write_text(t)
         rc = mgr.run(job, "pw.x", sd / "scf.in", sd / "scf.out", np_, cwd=sd)
         _check(job, "sp_scf", sd / "scf.out", rc)
