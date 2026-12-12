@@ -147,6 +147,72 @@ def find_replacement(name: str) -> str | None:
     return None
 
 
+def element_of(path: Path) -> str | None:
+    txt = path.read_text(errors="replace")[:20000]
+    m = re.search(r'element\s*=\s*"\s*([A-Z][a-z]?)\s*"', txt) or re.search(r"^\s*([A-Z][a-z]?)\s+Element", txt, re.M)
+    if m:
+        return m.group(1)
+    m = GENERIC_RE.match(path.name)
+    return m.group(1) if m else None
+
+
+def functional_of(path: Path) -> str | None:
+    """PSlibrary functional name (pz, pbe, pbesol, blyp, pw91) from the UPF header, None if not recognised."""
+    txt = path.read_text(errors="replace")[:20000]
+    m = (re.search(r'functional\s*=\s*"([^"]+)"', txt)
+         or re.search(r"^\s*(.+?)\s+Exchange-Correlation functional", txt, re.M))
+    if not m:
+        return None
+    w = m.group(1).upper().split()
+    if w in (["PBE"], ["PZ"], ["LDA"], ["PBESOL"], ["BLYP"], ["PW91"]):
+        return {"LDA": "pz"}.get(w[0], w[0].lower())
+    if "PSX" in w:
+        return "pbesol"
+    if "PBX" in w or "PBE" in w:
+        return "pbe"
+    if "LYP" in w or "BLYP" in w:
+        return "blyp"
+    if "GGX" in w:
+        return "pw91"
+    if "SLA" in w and ("PZ" in w or "NOGX" in w):
+        return "pz"
+    return None
+
+
+def suggested_cutoffs(path: Path) -> tuple[float | None, float | None]:
+    """'Suggested minimum cutoff for wavefunctions / charge density' from a PSlibrary PP_INFO, in Ry."""
+    txt = path.read_text(errors="replace")[:20000]
+    wf = re.search(r"Suggested minimum cutoff for wavefunctions:\s*([\d.]+)", txt)
+    rho = re.search(r"Suggested minimum cutoff for charge density:\s*([\d.]+)", txt)
+    return (float(wf.group(1)) if wf else None, float(rho.group(1)) if rho else None)
+
+
+def paw_alternative(path: Path, accept=lambda p: True, func: str | None = None) -> Path | None:
+    """The PSlibrary PAW file with the same element as `path` and functional `func` (default: that of `path`)
+    for which accept(file) is true, from QE Studio's library or downloaded: 1.0.0 before older versions,
+    valence tags in PSL_TAGS order."""
+    el, func = element_of(path), func or functional_of(path)
+    if not el or not func:
+        return None
+    for v in PSL_VERSIONS:
+        for t in PSL_TAGS:
+            n = f"{el}.{func}-{t + '-' if t else ''}kjpaw_psl.{v}.UPF"
+            p = find(n)
+            if p is None:
+                online = exists_online(n)
+                if online is None:          # offline: only the local library can be used
+                    continue
+                if not online:
+                    continue
+                try:
+                    p = download(n)
+                except (RuntimeError, FileNotFoundError, OSError):
+                    continue
+            if accept(p):
+                return p
+    return None
+
+
 def download(name: str) -> Path:
     name = safe_name(name)
     LIBRARY.mkdir(parents=True, exist_ok=True)

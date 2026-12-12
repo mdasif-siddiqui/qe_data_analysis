@@ -95,6 +95,7 @@ input:not([type=checkbox]) { font: inherit; padding: 5px 8px; border: 1px solid 
 .steps li.done .ic { color: var(--good); } .steps li.failed .ic { color: var(--critical); } .steps li.running .ic { color: var(--accent); }
 .steps li .t { margin-left: auto; color: var(--text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
 .steps li .err { display: block; color: var(--critical); font-size: 12px; white-space: pre-wrap; }
+.steps li.skipped .err, .steps li.done .err { color: var(--text-secondary); }   /* a note, not an error */
 pre { font: 12px/1.45 ui-monospace, Consolas, monospace; background: var(--surface-1); border: 1px solid var(--border); border-radius: 6px; padding: 10px; overflow: auto; max-height: 320px; white-space: pre-wrap; }
 details summary { cursor: pointer; color: var(--text-secondary); font-size: 13px; }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 16px; }

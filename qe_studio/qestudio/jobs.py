@@ -1724,6 +1724,83 @@ def build_gipaw(job: Job, out: Path):
         job.log("GIPAW build failed: " + " | ".join(tail))
 
 
+def _gipaw_pseudos(job: Job, text: str, nd: Path) -> str:
+    """Put GIPAW-ready pseudopotentials in nd/pseudos and return the NMR input that uses them. A file without
+    GIPAW data (e.g. a norm-conserving one kept for ph.x Raman) is replaced, for the NMR steps only, by the
+    PSlibrary PAW file of the same element and functional; ecutwfc / ecutrho are raised to its suggested values.
+    Raises RuntimeError with the reason when no replacement can be found."""
+    src, dst = job.dir / "pseudos", nd / "pseudos"
+    dst.mkdir(exist_ok=True)
+    ready = lambda f: nmr.gipaw_ready(f)[0]
+    names = list(dict.fromkeys(s["pseudo"] for s in qein.species_list(qein.parse_input(text))))
+    missing = [n for n in names if not (src / n).is_file()]
+    if missing:
+        raise RuntimeError("NMR: pseudopotential file(s) missing: " + ", ".join(missing))
+
+    def pick(func):
+        """{name: replacement Path or None (kept)} for functional func (None = each file's own), or the list
+        of files that could not be replaced."""
+        out, failed = {}, []
+        for n in names:
+            p = src / n
+            if ready(p) and (func is None or pseudos.functional_of(p) == func):
+                out[n] = None
+                continue
+            ap = pseudos.paw_alternative(p, accept=ready, func=func)
+            if ap:
+                out[n] = ap
+            else:
+                failed.append(f"{n} ({nmr.gipaw_ready(p)[1]})")
+        return out, failed
+
+    chosen, failed = pick(None)
+    switched = None
+    if failed:
+        funcs = {pseudos.functional_of(src / n) for n in names}
+        if funcs != {"pbe"}:
+            chosen, failed2 = pick("pbe")
+            if not failed2:
+                switched = "/".join(sorted(f or "?" for f in funcs))
+    if failed and not switched:
+        raise RuntimeError("These pseudopotentials have no usable GIPAW data, and no GIPAW-ready PSlibrary PAW "
+                           "file of the same element was found locally or in the QE library: " + "; ".join(failed) +
+                           ". Upload PAW files with GIPAW data (CIF converter: 'PBE PAW, for NMR').")
+    repl, notes = {}, []
+    for n, ap in chosen.items():
+        if ap is None:
+            shutil.copy2(src / n, dst / n)
+        else:
+            shutil.copy2(ap, dst / ap.name)
+            repl[n] = ap.name
+            notes.append(f"{n} → {ap.name}")
+    if not repl:
+        return text
+    text = replace_pseudo_names(text, repl)
+    if switched and qein.get(qein.parse_input(text), "system", "input_dft") is not None:
+        text = qein.remove_param(text, "system", "input_dft")
+    parsed = qein.parse_input(text)
+    wf0 = float(qein.get(parsed, "system", "ecutwfc"))
+    rho0 = float(qein.get(parsed, "system", "ecutrho", 4 * wf0))
+    sug = [pseudos.suggested_cutoffs(dst / a) for a in set(repl.values())]
+    wf = max([wf0] + [w for w, _ in sug if w])
+    rho = max([rho0, 4 * wf] + [r for _, r in sug if r])
+    text = qein.set_param(text, "system", "ecutwfc", wf)
+    text = qein.set_param(text, "system", "ecutrho", rho)
+    if qein.get(parsed, "system", "nbnd") is not None:
+        text = qein.remove_param(text, "system", "nbnd")    # the PAW file may have more valence electrons
+    job.log("NMR: GIPAW needs PAW reconstruction data, so the NMR steps (only) use "
+            + "; ".join(notes) + ". " +
+            (f"Cutoffs raised to the PSlibrary suggested minimum: ecutwfc {wf0:g} → {wf:g}, ecutrho {rho0:g} → "
+             f"{rho:g} Ry. " if (wf, rho) != (wf0, rho0) else
+             f"The input's cutoffs ({wf0:g} / {rho0:g} Ry) already meet its suggested minimum. ") +
+            "All other steps keep the input's pseudopotentials.")
+    if switched:
+        job.log(f"NMR: no GIPAW-ready PAW files exist for the input's functional ({switched.upper()}), so the "
+                "NMR SCF and shieldings use PBE on the structure from the earlier steps. Compare the shieldings "
+                "with PBE references.")
+    return text
+
+
 def run_nmr(mgr: Manager, job: Job, text: str, prefix: str, np_: int):
     """SCF and gipaw.x (job = 'nmr') with the self-built QE-GIPAW, in runs/<id>/nmr/."""
     nd = job.dir / "nmr"
@@ -1742,11 +1819,10 @@ def run_nmr(mgr: Manager, job: Job, text: str, prefix: str, np_: int):
     occ = str(qein.get(qein.parse_input(text), "system", "occupations", "fixed")).lower()
     if occ != "fixed":
         return skip("NMR shielding (GIPAW job 'nmr') needs an insulator with occupations = 'fixed'.")
-    bad = [f"{p.name} ({why})" for p in sorted((job.dir / "pseudos").iterdir())
-           if p.is_file() for ok, why in [nmr.gipaw_ready(p)] if not ok]
-    if bad:
-        return skip("These pseudopotentials have no usable GIPAW data: " + "; ".join(bad) +
-                    ". Use PSlibrary PAW files (CIF converter: 'PBE PAW, for NMR').")
+    try:
+        text = _gipaw_pseudos(job, text, nd)
+    except RuntimeError as e:
+        return skip(str(e))
     if not nmr.available():
         if config.PUBLIC or not has_build_step:
             return skip("GIPAW is not installed on this computer. Run build_gipaw.sh once in Ubuntu "
@@ -1763,7 +1839,7 @@ def run_nmr(mgr: Manager, job: Job, text: str, prefix: str, np_: int):
     def nmr_scf():
         t = qein.set_param(text, "control", "calculation", "scf")
         t = qein.set_param(t, "control", "outdir", outdir)
-        t = qein.set_param(t, "control", "pseudo_dir", "../pseudos/")
+        t = qein.set_param(t, "control", "pseudo_dir", "./pseudos/")
         t = qein.set_param(t, "electrons", "conv_thr", 1e-10)
         t = _no_gamma_tricks(job, t, "nmr_scf")
         (nd / "scf.in").write_text(t)

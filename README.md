@@ -50,7 +50,7 @@ first time you run a calculation with **NMR** ticked, QE Studio builds it automa
 - **Needs:** internet (compilers and source code are downloaded) and about 2.2 GB of disk space. No admin rights.
 - **Progress:** the step shows the build messages live; the full logs are in `~/gipaw/*.log`.
 - **Skipped when it can't be used:** the build does not start if the input cannot do NMR anyway (smearing instead of
-  fixed occupations, or pseudopotentials without GIPAW data).
+  fixed occupations, or pseudopotentials without GIPAW data for which no PSlibrary PAW replacement can be found).
 
 To build it in advance instead (e.g. before going offline), run once in Ubuntu:
 
@@ -736,8 +736,13 @@ What is left is either outside what these QE programs calculate or simply not te
 - **NMR:**
   - **Insulators only** (`occupations = 'fixed'`). Knight shifts of metals are not calculated; NMR of magnetic systems is untested.
   - **Pseudopotentials:** they must carry GIPAW data. PSlibrary **PAW** files work. PSlibrary ultrasoft files contain
-    GIPAW sections with zero radii that `gipaw.x` rejects, and norm-conserving `pz-vbc`/`bhs` files have none; the app
-    checks this and explains.
+    GIPAW sections with zero radii that `gipaw.x` rejects, and norm-conserving `pz-vbc`/`bhs` files have none.
+  - **Automatic swap for the NMR steps:** a file without GIPAW data is replaced, for the NMR SCF and `gipaw.x` only,
+    by the PSlibrary PAW file of the same element and functional, and the cutoffs are raised to its suggested
+    minimum if needed. All other steps (e.g. ph.x Raman, which needs LDA norm-conserving files) keep your files, so
+    one run can give both Raman and NMR. The QE library has no GIPAW-ready LDA PAW files for many elements (Si, for
+    one); the NMR steps then use PBE PAW files for every element, on the structure from the earlier steps, and the
+    log says so. Tested on silicon with `Si.pz-vbc.UPF`: σ(²⁹Si) = 420.3 ppm with `Si.pbe-n-kjpaw_psl.1.0.0.UPF`.
   - **Accuracy:** chemical shifts are only as good as the reference. Use a reference computed with the same
     pseudopotentials, cutoff and k-grid. Tested: 3C-SiC ¹³C δ = 20.2 ppm with diamond as reference, vs 18.4 measured;
     α-quartz ²⁹Si σ = 436.5 ppm (but δ ≈ −91 vs −107.4 ppm when SiC is used as the reference); NaF ¹⁹F δ = −228.0
