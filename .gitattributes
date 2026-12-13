@@ -3,3 +3,4 @@
 *.py text eol=lf
 *.in text eol=lf
 *.bat text eol=crlf
+*.slurm text eol=lf
