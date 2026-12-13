@@ -31,3 +31,10 @@ MAX_UPLOAD_MB = _int("QE_STUDIO_MAX_UPLOAD_MB", 20 if PUBLIC else 500)
 KEEP_DAYS = _int("QE_STUDIO_KEEP_DAYS", 3 if PUBLIC else 0)                 # delete older runs; 0 = keep
 MAX_NP = _int("QE_STUDIO_MAX_NP", 0)                                         # 0 = all available cores
 NPOOL = _int("QE_STUDIO_NPOOL", 0)       # k-point pools (-nk) for pw.x/ph.x/hp.x: 0 = automatic, 1 = off, N = fixed
+
+# clusters (batch.py): number of MPI processes, the MPI launcher and the scratch folder
+# QE_STUDIO_NP: default = SLURM_NTASKS or the PBS/LSF equivalent when set, else the physical cores of this machine
+NP = _int("QE_STUDIO_NP", 0) or _int("SLURM_NTASKS", 0) or _int("PBS_NP", 0) or _int("LSB_DJOB_NUMPROC", 0)
+# launcher in front of pw.x / ph.x, e.g. "srun" or "mpirun -np {np}" ({np} = number of processes); empty = automatic
+MPI = os.environ.get("QE_STUDIO_MPI", "").strip()
+SCRATCH = os.environ.get("QE_STUDIO_SCRATCH", "")       # outdir for QE's large files; default ~/.cache/qe_studio

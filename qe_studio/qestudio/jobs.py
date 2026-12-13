@@ -10,6 +10,7 @@ import math
 import os
 import queue
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -26,7 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 RUNS = ROOT / "runs"
 # QE's scratch (outdir: wavefunctions, charge density) lives on the Linux filesystem: reading and
 # writing it under /mnt/c is several times slower. Inputs/outputs stay in runs/<id>/.
-SCRATCH = Path.home() / ".cache" / "qe_studio"
+SCRATCH = Path(config.SCRATCH).expanduser() if config.SCRATCH else Path.home() / ".cache" / "qe_studio"
 QE_BIN = Path(config.QE_BIN) if config.QE_BIN else Path.home() / "miniforge3" / "envs" / "qe" / "bin"
 if not (QE_BIN / "pw.x").exists() and shutil.which("pw.x"):
     QE_BIN = Path(shutil.which("pw.x")).parent
@@ -48,6 +49,8 @@ def _cpu_quota() -> int | None:
 
 
 def physical_cores() -> int:
+    if config.NP:            # cluster allocation (SLURM_NTASKS etc.) or QE_STUDIO_NP: may span several nodes
+        return config.NP
     n = None
     try:
         out = subprocess.run(["lscpu", "-p=CORE,SOCKET"], capture_output=True, text=True).stdout
@@ -206,12 +209,16 @@ class Job:
 
 # --------------------------------------------------------------------------- manager
 class Manager:
-    def __init__(self):
+    def __init__(self, batch: bool = False):
+        """batch=True (batch.py): no queue thread and no clean-up of other runs, which may be running in other
+        batch jobs that share the runs folder."""
         RUNS.mkdir(exist_ok=True)
         self.q: "queue.Queue[str]" = queue.Queue()
         self.jobs: dict[str, Job] = {}
         self.current: Job | None = None
         self.launcher: str | None = None  # remembered working launch mode
+        if batch:
+            return
         # jobs interrupted by a restart are marked as such
         for d in RUNS.iterdir():
             j = Job(d.name)
@@ -300,7 +307,9 @@ class Manager:
             env.update(nmr.env())
         # launch modes, tried in order until the program actually starts:
         #   "mpi" -> mpirun -np N ; "mpi_cma" -> same with CMA shared memory disabled ; "serial"
-        if use_mpi and np_ > 1:
+        if use_mpi and np_ > 1 and config.MPI and not gipaw:
+            modes = ["custom"]             # QE_STUDIO_MPI, e.g. srun on a cluster
+        elif use_mpi and np_ > 1:
             modes = [self.launcher] if self.launcher else ["mpi", "mpi_cma", "serial"]
         else:
             modes = ["serial"]
@@ -308,6 +317,8 @@ class Manager:
         for mode in modes:
             env_m = dict(env)
             launcher: list[str] = []
+            if mode == "custom":
+                launcher = shlex.split(config.MPI.replace("{np}", str(np_)))
             if mode in ("mpi", "mpi_cma"):
                 launcher = [str(nmr.BUILD_ENV / "bin" / "mpirun") if gipaw else exe("mpirun"), "-np", str(np_)]
                 if os.geteuid() == 0:
@@ -342,7 +353,7 @@ class Manager:
                 raise RuntimeError("Cancelled by user")
             text = out.read_text(errors="replace")
             started = re.search(r"Program \S+ v\.", text) is not None
-            if started or mode == "serial":
+            if started or mode in ("serial", "custom"):
                 if use_mpi and np_ > 1 and self.launcher is None and started:
                     self.launcher = mode
                     job.log(f"Launch mode '{mode}' works; using it for later runs.")
@@ -982,6 +993,13 @@ def run_pipeline(mgr: Manager, job: Job):
     prefix = str(qein.get(parsed, "control", "prefix", "pwscf"))
     results: dict = {"prefix": prefix, "np": np_}
     outdir = str(job.scratch) + "/"
+    # resume (batch.py --resume): continue a run that was stopped, e.g. by a cluster's wall-time limit. A finished
+    # relaxation and finished Gamma phonons are kept, an unfinished relaxation continues from its last structure,
+    # finite-difference Raman skips the modes already in fdraman.json; everything else runs again.
+    resume = bool(st.get("resume"))
+    if resume:
+        job.log(f"--- resumed on {os.uname().nodename if hasattr(os, 'uname') else 'this computer'} "
+                f"with {np_} MPI processes ---")
 
     # ---- prepare
     def prepare():
@@ -1018,7 +1036,8 @@ def run_pipeline(mgr: Manager, job: Job):
                                       "PSlibrary file of the same element and functional: "
                                       + ", ".join(f"{a} → {b}" for a, b in repl.items()) + ".")
             job.update(pseudo_note=results["pseudo_note"])
-        shutil.rmtree(job.scratch, ignore_errors=True)  # never reuse a save dir from another run/version
+        if not resume:
+            shutil.rmtree(job.scratch, ignore_errors=True)  # never reuse a save dir from another run/version
         job.scratch.mkdir(parents=True, exist_ok=True)
         job.log(f"Scratch (outdir) folder: {outdir}")
         job.log(f"Pseudopotentials ready: {', '.join(names)}")
@@ -1046,7 +1065,25 @@ def run_pipeline(mgr: Manager, job: Job):
 
     # ---- relaxation: every later step (SCF, bands, DOS, phonons, IR/Raman, UV-Vis, NMR) uses the relaxed structure
     rmode = st.get("relax_mode")
-    if rmode and any(s["name"] == "relax" for s in st["steps"]):
+    relax_done = resume and (d / "relax.json").exists()
+    if rmode and relax_done:
+        job.step("relax", status="done", error="Kept from the earlier run (resumed).")
+        job.log("relax: finished in the earlier run; scf.in already has the relaxed structure.")
+    elif rmode and resume and (d / "relax.out").exists() and \
+            re.search(r"^!", (d / "relax.out").read_text(errors="replace"), re.M):
+        n = 1
+        while (d / f"relax_part{n}.out").exists():
+            n += 1
+        try:
+            new_text, _ = relaxed_input(scf_in.read_text(), d / "relax.out", rmode)
+            scf_in.write_text(new_text)
+            how = "continuing from its last structure"
+        except Exception as e:          # output cut off in the middle of a structure block
+            how = f"its last structure could not be read ({e}), so the relaxation starts again"
+        shutil.move(str(d / "relax.out"), str(d / f"relax_part{n}.out"))
+        job.log(f"relax: the earlier run stopped before converging; {how} (earlier output kept as "
+                f"relax_part{n}.out).")
+    if rmode and not relax_done and any(s["name"] == "relax" for s in st["steps"]):
         def relax():
             rd = job.scratch / "relax"
             rd.mkdir(parents=True, exist_ok=True)
@@ -1516,6 +1553,28 @@ def run_spectra(mgr: Manager, job: Job, text: str, prefix: str, scf_res: dict, n
     scratch.mkdir(parents=True, exist_ok=True)
     outdir = str(scratch) + "/"
 
+    def finished(f: Path) -> bool:
+        return f.exists() and "JOB DONE" in f.read_text(errors="replace")
+
+    # resume: Gamma phonons that finished are kept; ph.x that was stopped restarts with recover = .true. when
+    # its scratch files (outdir/_ph0) survived; otherwise both steps run again
+    resume = bool(job.load().get("resume"))
+    ph_done = resume and finished(sd / "ph.out") and (sd / f"{prefix}.dynG").exists()
+    ph_recover = (resume and not ph_done and finished(sd / "scf.out") and (sd / "ph.out").exists()
+                  and (scratch / "_ph0").is_dir() and (scratch / f"{prefix}.save").is_dir())
+    if ph_done or ph_recover:
+        job.step("sp_scf", status="done", error="Kept from the earlier run (resumed).")
+    if ph_done:
+        job.step("sp_ph", status="done", error="Kept from the earlier run (resumed).")
+        job.log("IR/Raman: Γ phonons finished in the earlier run; kept.")
+    elif ph_recover:
+        n = 1
+        while (sd / f"ph_part{n}.out").exists():
+            n += 1
+        shutil.copy(sd / "ph.out", sd / f"ph_part{n}.out")
+        job.log(f"IR/Raman: ph.x was stopped in the earlier run; restarting it with recover = .true. "
+                f"(earlier output kept as spectra/ph_part{n}.out).")
+
     def sp_scf():
         t = qein.set_param(text, "control", "calculation", "scf")
         t = qein.set_param(t, "control", "outdir", outdir)
@@ -1532,13 +1591,27 @@ def run_spectra(mgr: Manager, job: Job, text: str, prefix: str, scf_res: dict, n
         (sd / "scf.in").write_text(t)
         rc = mgr.run(job, "pw.x", sd / "scf.in", sd / "scf.out", np_, cwd=sd)
         _check(job, "sp_scf", sd / "scf.out", rc)
-    _timed(job, "sp_scf", sp_scf)
+    if not (ph_done or ph_recover):
+        _timed(job, "sp_scf", sp_scf)
 
     def sp_ph():
-        (sd / "ph.in").write_text(spectra.ph_gamma_input(prefix, outdir, raman))
+        t = spectra.ph_gamma_input(prefix, outdir, raman)
+        if ph_recover:
+            t = t.replace("  epsil = .true.\n", "  epsil = .true.\n  recover = .true.\n")
+        (sd / "ph.in").write_text(t)
         rc = mgr.run(job, "ph.x", sd / "ph.in", sd / "ph.out", np_, cwd=sd)
+        if ph_recover and not finished(sd / "ph.out") and not job.cancelled:
+            # files cut off by the kill (e.g. the mixing history) can make the restart fail: start ph.x afresh
+            err = "; ".join(qeout.errors_of((sd / "ph.out").read_text(errors="replace"))) \
+                if (sd / "ph.out").exists() else ""
+            job.log(f"ph.x restart failed ({err or f'exit code {rc}'}); running ph.x from the beginning.")
+            shutil.copy(sd / "ph.out", sd / "ph_recover_failed.out")
+            shutil.rmtree(scratch / "_ph0", ignore_errors=True)
+            (sd / "ph.in").write_text(spectra.ph_gamma_input(prefix, outdir, raman))
+            rc = mgr.run(job, "ph.x", sd / "ph.in", sd / "ph.out", np_, cwd=sd)
         _check(job, "sp_ph", sd / "ph.out", rc)
-    _timed(job, "sp_ph", sp_ph)
+    if not ph_done:
+        _timed(job, "sp_ph", sp_ph)
 
     molecule = is_molecule(text)
 

@@ -106,6 +106,37 @@ In short: **double-click → work in the browser → close the window.**
   button, which only opens Windows Explorer.
 - **macOS:** not supported as-is. `setup_wsl.sh` installs the Linux build of Miniforge.
 
+### Running on a cluster (no web server)
+
+Large systems (e.g. IR + Raman of a 25-atom molecule) need more memory and cores than a laptop. `batch.py` runs the
+same pipeline from the command line, and the run folder it makes opens in QE Studio like any other run.
+
+1. **On the cluster:** clone the repo. Make QE available (`module load ...`, or `QE_BIN=/path/to/bin`) and a Python 3
+   with `numpy scipy ase spglib` (e.g. `conda create -n qestudio -c conda-forge python numpy scipy ase spglib`).
+   Flask is not needed. Pseudopotentials are downloaded as usual; without internet, copy `qe_studio/pseudo_library/`
+   from your PC or pass the files with `--pseudo`.
+2. **Edit and submit** `qe_studio/cluster/run_qe_studio.slurm` (partition, cores, modules, input, flags), from the
+   `qe_studio` folder: `sbatch cluster/run_qe_studio.slurm`.
+   - Without SLURM: `python batch.py run INPUT.in --relax relax --ir-raman` in your own job script.
+     `python batch.py run --help` lists the options.
+   - Settings come from environment variables:
+     - `QE_STUDIO_NP`: the number of MPI processes, by default `SLURM_NTASKS`.
+     - `QE_STUDIO_MPI`: the launcher, such as `srun` or `mpirun -np {np}`.
+     - `QE_STUDIO_SCRATCH`: QE's scratch folder.
+3. **Wall-time limits:** the script stops the run 10 minutes before the limit and resubmits itself with
+   `python batch.py resume <run id>`. A resumed run:
+   - keeps a finished relaxation, and continues an unfinished one from its last structure;
+   - keeps finished Γ phonons, and restarts a stopped `ph.x` with `recover`, or from the beginning if that fails;
+   - continues finite-difference Raman with the next mode.
+   Everything else runs again (it is cheap by comparison). `python batch.py status <run id>` shows the steps.
+4. **Results:** copy `qe_studio/runs/<run id>/` to `qe_studio\runs\` on your PC and open it in the Runs tab.
+
+`cluster/ph_te3_ph.in` is C₆H₅–Te–Te–Te–C₆H₅ in a box with 6 Å of vacuum, built from the relaxed CH₃–Te₃–CH₃
+chain (phenyl rings perpendicular to the C–Te–Te planes). Use PBE PAW at 50/400 Ry, as for CH₃–Te₃–CH₃. It needs
+about 12 GB with Γ tricks and 23 GB without (pw.x estimates), and has 69 optical modes. On a laptop that would be
+roughly 2–3 weeks; on 64 cores, very roughly 2–3 days (most of it finite-difference Raman, 2 pw.x + 2 ph.x runs
+per mode).
+
 ### Keeping several PCs in sync
 
 After changing code on one PC, commit and push there, then run `git pull` in `qe_data_analysis` on the other.
